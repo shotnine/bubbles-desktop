@@ -4,19 +4,19 @@
 
 .glass-page .top-bar {
   background-color: transparent;
-  background-image: linear-gradient(to bottom, var(--im-page) 25%, transparent);
+  background-image: linear-gradient(to bottom, var(--im-page) 25%, alpha(var(--im-page), 0));
   box-shadow: none;
 }
 .glass-page .bottom-bar {
   background-color: transparent;
-  background-image: linear-gradient(to top, var(--im-page) 10%, transparent);
+  background-image: linear-gradient(to top, var(--im-page) 10%, alpha(var(--im-page), 0));
   box-shadow: none;
 }
 .glass-page headerbar { background: none; box-shadow: none; min-height: 52px; }
 
 .glass, .glass-page headerbar button.back, popover.chat-menu > contents, popover.message-menu > contents {
   background-color: var(--im-glass);
-  background-image: linear-gradient(to bottom, var(--im-shine), transparent 45%);
+  background-image: linear-gradient(to bottom, var(--im-shine), alpha(var(--im-shine), 0) 45%);
   border: 1px solid var(--im-edge);
   box-shadow: 0 4px 18px var(--im-shadow);
   backdrop-filter: blur(22px);
@@ -113,7 +113,7 @@ button.pin-tile:drop(active) { box-shadow: none; background-color: alpha(var(--i
 .compose-pill entry { padding: 0 6px 0 12px; }
 .search-glass.glass {
   background-color: var(--im-glass);
-  background-image: linear-gradient(to bottom, var(--im-shine), transparent 45%);
+  background-image: linear-gradient(to bottom, var(--im-shine), alpha(var(--im-shine), 0) 45%);
   border: 1px solid var(--im-edge);
   box-shadow: 0 4px 18px var(--im-shadow);
   min-height: 38px;
@@ -188,8 +188,8 @@ menubutton.speed > button { min-width: 38px; min-height: 26px; padding: 0 4px; f
 /* --- chat backgrounds --- */
 /* Softened by the page's own colour, so that bubbles stand out. */
 .wall { opacity: 0.8; }
-.on-wall .top-bar { background-image: linear-gradient(to bottom, alpha(var(--im-page), 0.6), transparent); }
-.on-wall .bottom-bar { background-image: linear-gradient(to top, alpha(var(--im-page), 0.5), transparent); }
+.on-wall .top-bar { background-image: linear-gradient(to bottom, alpha(var(--im-page), 0.6), alpha(var(--im-page), 0)); }
+.on-wall .bottom-bar { background-image: linear-gradient(to top, alpha(var(--im-page), 0.5), alpha(var(--im-page), 0)); }
 .on-wall .dim-label, .on-wall .sender-name, .on-wall .transcript, .on-wall button.transcribe {
   color: var(--im-text);
   opacity: 0.9;

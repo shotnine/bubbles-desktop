@@ -14,6 +14,23 @@ use gstreamer_video::VideoFrameExt;
 
 use crate::image::{DecodedRgba, ImageLoadError};
 
+/// What playing, recording and calls are built from.
+#[cfg(windows)]
+const PARTS: &[&str] = &[
+    "appsink", "appsrc", "audioconvert", "audioresample", "autoaudiosink", "avdec_h264", "avdec_h265", "capsfilter",
+    "d3d11download", "d3d11screencapturesrc", "decodebin", "fdkaacdec", "gtk4paintablesink", "h264parse", "h265parse",
+    "jpegdec", "level", "matroskademux", "mpegaudioparse", "oggdemux", "opusdec", "opusenc", "playbin", "qtdemux",
+    "scaletempo", "videoconvert", "videoflip", "videorate", "videoscale", "vorbisdec", "wasapi2sink", "wasapi2src",
+    "wavparse", "webrtcdsp", "webrtcechoprobe",
+];
+
+/// Those of them that aren't there; for checking a package.
+#[cfg(windows)]
+pub fn missing_parts() -> Vec<&'static str> {
+    ensure_gst_init();
+    PARTS.iter().copied().filter(|name| gst::ElementFactory::find(name).is_none()).collect()
+}
+
 /// Initialise gstreamer and register the static gtk4paintablesink plugin,
 /// both exactly once per process.
 #[allow(dead_code)]

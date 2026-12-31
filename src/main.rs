@@ -126,6 +126,13 @@ fn main() -> glib::ExitCode {
         return glib::ExitCode::SUCCESS;
     }
 
+    // BUBBLES_PARTS=file writes down what the package lacks, and exits.
+    #[cfg(windows)]
+    if let Some(to) = std::env::var_os("BUBBLES_PARTS") {
+        let missing = video::missing_parts();
+        let _ = std::fs::write(to, missing.join(" "));
+        return if missing.is_empty() { glib::ExitCode::SUCCESS } else { glib::ExitCode::FAILURE };
+    }
     #[cfg(windows)]
     windows::prepare(APP_ID);
 

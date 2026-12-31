@@ -27,6 +27,12 @@ nothing here.
 - Lists for codes and spam, muted chats, and hidden chats behind a passcode
 - Export of chats, with their photos and files
 
+## Windows (early)
+
+The [Windows workflow](.github/workflows/windows.yml) builds and tests a folder with everything in it, in an MSYS2
+UCRT64 environment; `bubbles.exe` in it starts the app. It opens and passes its tests there, but signing in, messages
+and calls have not been tried on Windows yet. Screen sharing shows the whole main screen.
+
 ## Develop
 
 The dev environment is a Nix flake devshell, wired for `direnv`:

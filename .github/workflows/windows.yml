@@ -70,9 +70,18 @@ jobs:
         timeout-minutes: 3
         run: |
           $env:PATH = "C:\Windows\System32;C:\Windows"
+          # As on another computer: elsewhere, without the source next to it.
+          Move-Item dist\Bubbles "$env:RUNNER_TEMP\Bubbles app"
+          Move-Item assets assets-away
+          $exe = "$env:RUNNER_TEMP\Bubbles app\bubbles.exe"
+          $env:BUBBLES_PARTS = "$PWD\parts.txt"
+          $p = Start-Process -FilePath $exe -PassThru -Wait
+          "missing parts: $(Get-Content parts.txt)"
+          if ($p.ExitCode) { throw "The package lacks something" }
+          Remove-Item Env:BUBBLES_PARTS
           $env:BUBBLES_DEMO = "1"
           $env:BUBBLES_SCREENSHOT = "$PWD\screenshot.png"
-          $p = Start-Process -FilePath "$PWD\dist\Bubbles\bubbles.exe" -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          $p = Start-Process -FilePath $exe -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
           Start-Sleep 25
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds

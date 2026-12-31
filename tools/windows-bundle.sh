@@ -14,7 +14,7 @@ for plugin in app audioconvert audiofx audiomixer audioparsers audiorate audiore
     avi coreelements d3d d3d11 d3d12 gio isomp4 jpeg level libav matroska mediafoundation mpegtsdemux multifile ogg \
     openh264 opengl opus opusparse pbtypes playback png rtp rtpmanager soup soundtouch subparse typefindfunctions \
     videoconvertscale videofilter videoparsersbad videorate videotestsrc volume vorbis vpx wasapi wasapi2 wavenc \
-    wavparse webrtcdsp audiobuffersplit wav; do
+    wavparse webrtcdsp audiobuffersplit fdkaac; do
   file=$from/lib/gstreamer-1.0/libgst$plugin.dll
   if [ -e "$file" ]; then cp "$file" "$to/lib/gstreamer-1.0/"; else echo "no plugin $plugin"; fi
 done
@@ -26,6 +26,9 @@ cp "$from"/share/glib-2.0/schemas/org.gtk.* "$to/share/glib-2.0/schemas/"
 glib-compile-schemas "$to/share/glib-2.0/schemas"
 cp -r "$from"/share/icons/{Adwaita,hicolor} assets/icons/hicolor "$to/share/icons/"
 rm -rf "$to"/share/icons/Adwaita/cursors
+# A list made before our icons came would hide them.
+find "$to/share/icons" -name icon-theme.cache -delete
+strip "$to/bubbles.exe"
 
 # Every library those ask for, as long as it isn't part of Windows.
 while
