@@ -247,6 +247,7 @@ impl Ui {
                     // the way they do on the phone.
                     #[cfg(feature = "rustpush")]
                     Box::new(crate::contacts_icloud::IcloudContactSource(glib::user_data_dir().join("bubbles"))),
+                    #[cfg(target_os = "linux")]
                     Box::new(crate::contacts_eds::EdsContactSource),
                     Box::new(VdirContactSource::new(VdirContactSource::default_root())),
                 ];
