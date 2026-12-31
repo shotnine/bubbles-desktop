@@ -552,8 +552,8 @@ impl InlineVideoPlayback {
             .name("inline-playbin")
             .build()
             .ok()?;
-        let uri = format!("file://{path}");
-        playbin.set_property("uri", &uri);
+        let uri = glib::filename_to_uri(path, None).ok()?;
+        playbin.set_property("uri", uri.as_str());
 
         let video_sink = gst::ElementFactory::make("gtk4paintablesink")
             .name("inline-video-sink")

@@ -10,7 +10,15 @@ use gstreamer::prelude::*;
 use std::collections::HashMap;
 use std::time::Instant;
 
-const SOUNDS: &str = "/usr/share/sounds/freedesktop/stereo";
+/// Where the system keeps the sound of this name.
+fn sound_file(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        let windows = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        let file = if name == "phone-incoming-call" { "Ring01.wav" } else { "Ring05.wav" };
+        return windows.join("Media").join(file);
+    }
+    PathBuf::from("/usr/share/sounds/freedesktop/stereo").join(format!("{name}.oga"))
+}
 
 /// Everything about calls the main window keeps.
 #[derive(Default)]
@@ -51,7 +59,7 @@ struct Tone {
 impl Tone {
     fn play(name: &str) -> Option<Self> {
         let player = gst::ElementFactory::make("playbin")
-            .property("uri", format!("file://{SOUNDS}/{name}.oga"))
+            .property("uri", glib::filename_to_uri(sound_file(name), None).ok()?.as_str())
             .build()
             .ok()?;
         let again = player.downgrade();

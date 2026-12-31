@@ -39,6 +39,9 @@ fn read_photo_from_file_uri(uri: &str) -> Option<Vec<u8>> {
         }
         std::path::PathBuf::from(path)
     };
+    // "/C:/folder" is how a link writes a Windows path.
+    #[cfg(windows)]
+    let path = path.to_str().map(|p| std::path::PathBuf::from(p.trim_start_matches('/'))).unwrap_or(path);
     std::fs::read(path).ok()
 }
 
@@ -297,6 +300,11 @@ mod tests {
         c.addresses.iter().map(|a| a.value.as_str()).collect()
     }
 
+    fn link_path(path: &std::path::Path) -> String {
+        let path = path.display().to_string().replace('\\', "/");
+        if path.starts_with('/') { path } else { format!("/{path}") }
+    }
+
     /// Parse a vCard whose PHOTO is a `VALUE=URI` pointing to a local file.
     /// The parser must read the file and set `avatar` to its bytes.
     #[test]
@@ -308,7 +316,7 @@ mod tests {
         fs::write(&avatar_path, &image_bytes).unwrap();
 
         // Construct a vCard 3.0 with a PHOTO;VALUE=URI:file://... line.
-        let uri = format!("file://{}", avatar_path.display());
+        let uri = format!("file://{}", link_path(&avatar_path));
         let vcard = format!(
             "\
 BEGIN:VCARD
@@ -363,7 +371,7 @@ END:VCARD";
         fs::write(&avatar_path, &image_bytes).unwrap();
 
         // Use a file://localhost/... URI.
-        let uri = format!("file://localhost{}", avatar_path.display());
+        let uri = format!("file://localhost{}", link_path(&avatar_path));
         let vcard = format!(
             "\
 BEGIN:VCARD
@@ -395,7 +403,7 @@ END:VCARD",
         let image_bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
         fs::write(&avatar_path, &image_bytes).unwrap();
 
-        let uri = format!("file://127.0.0.1{}", avatar_path.display());
+        let uri = format!("file://127.0.0.1{}", link_path(&avatar_path));
         let vcard = format!(
             "\
 BEGIN:VCARD

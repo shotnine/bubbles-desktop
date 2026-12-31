@@ -11,6 +11,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
+    # Free of charge only in public repositories.
+    if: ${{ !github.event.repository.private }}
     runs-on: windows-latest
     timeout-minutes: 150
     defaults:
@@ -29,25 +31,35 @@ jobs:
             gcc:p rust:p pkgconf:p cmake:p ninja:p nasm:p clang:p protobuf:p
             gtk4:p libadwaita:p adwaita-icon-theme:p libheif:p ffmpeg:p
             gstreamer:p gst-plugins-base:p gst-plugins-good:p gst-plugins-bad:p gst-libav:p
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
-          path: |
+          path: &kept |
             target
             cargo-home
-          key: windows-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: windows-${{ hashFiles('Cargo.lock') }}-
+          key: windows-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: windows-
       - name: Build
         run: |
           export CARGO_HOME="$PWD/cargo-home"
-          cargo build --release
+          # Otherwise headers are read the way Microsoft's compiler would.
+          export BINDGEN_EXTRA_CLANG_ARGS=--target=x86_64-w64-windows-gnu
+          cargo build --release --keep-going
       - name: Test
         run: |
           export CARGO_HOME="$PWD/cargo-home"
+          export BINDGEN_EXTRA_CLANG_ARGS=--target=x86_64-w64-windows-gnu
           cargo test --release --bin bubbles
+      # Also after a failure, so that the next run needn't start over.
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: *kept
+          key: windows-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
       - name: Pack
+        id: pack
         run: bash tools/windows-bundle.sh
       - name: Start it
-        if: always()
+        if: steps.pack.outcome == 'success'
         shell: pwsh
         timeout-minutes: 3
         run: |
