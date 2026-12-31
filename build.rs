@@ -39,9 +39,22 @@ fn main() -> Result<()> {
             println!("cargo:rustc-link-lib=atomic");
         }
 
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+            // Unicorn and zlib both bring a `crc32`, the same function.
+            println!("cargo:rustc-link-arg=-Wl,--allow-multiple-definition");
+        }
+
         let mut prost_build = prost_build::Config::new();
         prost_build.protoc_arg("--experimental_allow_proto3_optional");
         prost_build.compile_protos(&["src/mac_hw_info.proto"], &["src/"])?;
+    }
+    // The program file's icon.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=assets/bubbles.ico");
+        let icon = format!("{}/icon.o", std::env::var("OUT_DIR").unwrap());
+        let done = Command::new("windres").args(["assets/windows.rc", "-O", "coff", "-o", &icon]).status()?;
+        assert!(done.success(), "build.rs: windres could not make the icon");
+        println!("cargo:rustc-link-arg-bins={icon}");
     }
     Ok(())
 }

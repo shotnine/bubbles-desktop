@@ -4,6 +4,9 @@
 //! when asked to. The sound itself, whether it plays at all and "do not
 //! disturb" stay up to the desktop's settings.
 
+// Windows has its own way; see `windows::notify`.
+#![cfg_attr(windows, allow(dead_code))]
+
 use super::*;
 use gtk::gio;
 
