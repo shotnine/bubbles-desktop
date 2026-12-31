@@ -22,6 +22,8 @@ jobs:
       - run: git config --global core.autocrlf false
         shell: pwsh
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -43,6 +45,10 @@ jobs:
           export CARGO_HOME="$PWD/cargo-home"
           # Otherwise headers are read the way Microsoft's compiler would.
           export BINDGEN_EXTRA_CLANG_ARGS=--target=x86_64-w64-windows-gnu
+          # A fresh checkout looks newer than the kept results; these seldom change.
+          for d in third_party crates; do
+            find $d -type f -print0 | xargs -0 touch -d "@$(git log -1 --format=%ct -- $d)"
+          done
           cargo build --release --keep-going
       - name: Test
         run: |

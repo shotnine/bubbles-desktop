@@ -105,6 +105,8 @@ prost-build = "0.12"
 [patch.crates-io]
 # h3-quinn must use the same quinn as the FaceTime relay link.
 quinn = { path = "third_party/quinn/quinn" }
+# Finds libheif with pkg-config on Windows as well.
+libheif-sys = { path = "third_party/libheif-sys" }
 
 # For trying out changes (./tweak): rebuilds much faster, runs a bit slower.
 [profile.quick]
