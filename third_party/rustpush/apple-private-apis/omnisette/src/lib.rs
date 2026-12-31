@@ -161,6 +161,11 @@ impl<T: AnisetteProvider> AnisetteClient<T> {
         }
     }
 
+    /// BUBBLES PATCH: ask the provider again instead of using cached headers.
+    pub fn expire(&mut self) {
+        self.generated_at = SystemTime::UNIX_EPOCH;
+    }
+
     pub async fn get_headers(&mut self) -> Result<&HashMap<String, String>, AnisetteError> {
         let last_generated = SystemTime::now().duration_since(self.generated_at).unwrap_or(Duration::from_secs(120));
 

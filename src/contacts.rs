@@ -265,7 +265,7 @@ fn title(
     let non_self: Vec<&String> = chat
         .participants
         .iter()
-        .filter(|p| !is_me(p.as_str()))
+        .filter(|p| !is_me(p.as_str()) && !crate::store::is_placeholder(p))
         .collect();
 
     // 3. Non-self participants → contact name, else pretty_addr, joined
@@ -284,6 +284,10 @@ fn title(
             })
             .collect::<Vec<_>>()
             .join(", ");
+    }
+
+    if chat.key.starts_with(crate::store::UNKNOWN_GROUP) {
+        return "Group chat".to_string();
     }
 
     // 4. All participants → pretty_addr, join
@@ -316,7 +320,8 @@ pub fn participant_display_name(
     }
 
     // 2. Contact lookup
-    if let Some(contact) = find_contact(contacts, address) {
+    // (a card without a name says less than the number does)
+    if let Some(contact) = find_contact(contacts, address).filter(|c| !c.display_name.trim().is_empty()) {
         return contact.display_name.clone();
     }
 
@@ -363,14 +368,14 @@ pub fn chat_avatar_bytes<'a>(
         .collect();
 
     // 3. Exactly one non-self participant → 1:1, try contact photo
+    // (from whichever of their cards has one).
     if non_self.len() == 1 {
-        if let Some(contact) = find_contact(contacts, non_self[0]) {
-            if let Some(bytes) = &contact.avatar {
-                if !bytes.is_empty() {
-                    return Some(&bytes[..]);
-                }
-            }
-        }
+        let parsed = parse_query(non_self[0])?;
+        return contacts
+            .iter()
+            .filter(|c| contact_matches_parsed(c, &parsed))
+            .filter_map(|c| c.avatar.as_deref())
+            .find(|bytes| !bytes.is_empty());
     }
 
     // 2+ non-self participants, 0 non-self, or no matching contact/photo → None
@@ -839,6 +844,9 @@ mod tests {
             unread: 0,
             custom_name: Some("Mom".into()),
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_display_title(&chat, &my_handles, &contacts),
@@ -861,6 +869,9 @@ mod tests {
             unread: 0,
             custom_name: Some("Mom".into()),
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_display_title(&chat, &my_handles, &contacts),
@@ -906,6 +917,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_display_title(&chat, &my_handles, &contacts),
@@ -936,6 +950,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_display_title(&chat, &my_handles, &contacts),
@@ -958,6 +975,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_display_title(&chat, &my_handles, &contacts),
@@ -1005,6 +1025,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(chat_display_title(&chat, &my_handles, &contacts), "Alice, Bob");
 
@@ -1049,6 +1072,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(chat_list_title(&group, &my_handles, &contacts), "Amy, Bob, +16175550199");
         assert_eq!(
@@ -1090,6 +1116,9 @@ mod tests {
             unread: 0,
             custom_name: Some("   ".into()),
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_display_title(&chat, &my_handles, &contacts),
@@ -1112,6 +1141,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_display_title(&chat, &my_handles, &contacts),
@@ -1201,6 +1233,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: Some("/path/to/face.png".into()),
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_avatar_bytes(&chat, &my_handles, &contacts),
@@ -1235,6 +1270,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_avatar_bytes(&chat, &my_handles, &contacts),
@@ -1281,6 +1319,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_avatar_bytes(&chat, &my_handles, &contacts),
@@ -1307,6 +1348,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_avatar_bytes(&chat, &my_handles, &contacts),
@@ -1341,6 +1385,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_avatar_bytes(&chat, &my_handles, &contacts),
@@ -1375,6 +1422,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: Some("   ".into()),
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_avatar_bytes(&chat, &my_handles, &contacts),
@@ -1398,6 +1448,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         assert_eq!(
             chat_avatar_bytes(&chat, &my_handles, &contacts),

@@ -8,6 +8,7 @@ mod imessage;
 mod error;
 mod auth;
 mod ids;
+pub mod avconference;
 pub mod sharedstreams;
 pub mod findmy;
 pub mod facetime;
@@ -37,13 +38,14 @@ pub mod mmcsp {
 use std::collections::HashMap;
 use std::fmt::Debug;
 
-pub use icloud_auth::{DefaultAnisetteProvider, GenerateVerificationTokenRequest, default_provider, default_provider_with_url, ArcAnisetteClient, LoginClientInfo, LoginState, AppleAccount, VerifyBody, TrustedPhoneNumber, AccountSession, SessionToken};
+pub use icloud_auth::{Error as AppleAuthError, DefaultAnisetteProvider, GenerateVerificationTokenRequest, default_provider, default_provider_with_url, ArcAnisetteClient, LoginClientInfo, LoginState, AppleAccount, VerifyBody, TrustedPhoneNumber, AccountSession, SessionToken};
 
 pub use util::{DebugRwLock, DebugMutex};
 use activation::ActivationInfo;
+pub use activation::activate;
 pub use aps::{APSConnectionResource, APSConnection, APSMessage, APSState};
 use async_trait::async_trait;
-pub use auth::{request_update_account, UpdateAccountFinish};
+pub use auth::{request_update_account, UpdateAccountFinish, MobileMeDelegateResponse};
 pub use mmcs::{FileContainer, prepare_put};
 pub use omnisette::AnisetteProvider;
 pub use imessage::messages::{TypingApp, SetTranscriptBackgroundMessage, UpdateProfileMessage, UpdateProfileSharingMessage, MessageInst, ShareProfileMessage, SharedPoster, ScheduleMode, PermanentDeleteMessage, OperatedChat, DeleteTarget, MoveToRecycleBinMessage, TextFormat, TextEffect, TextFlags, LinkMeta, LPLinkMetadata, LPSpecializationMetadata, ReactMessageType, ErrorMessage, Reaction, UnsendMessage, EditMessage, UpdateExtensionMessage, PartExtension, ReactMessage, ChangeParticipantMessage, LPImageMetadata, RichLinkImageAttachmentSubstitute, LPIconMetadata, AttachmentType, ExtensionApp, BalloonLayout, Balloon, ConversationData, Message, MessageType, Attachment, NormalMessage, RenameMessage, IconChangeMessage, MessageParts, MessagePart, MMCSFile, IndexedMessagePart};

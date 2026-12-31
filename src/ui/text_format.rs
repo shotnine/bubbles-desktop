@@ -18,6 +18,11 @@ fn url_re() -> &'static Regex {
     })
 }
 
+/// The first link in a text.
+pub(super) fn first_url(text: &str) -> Option<&str> {
+    url_re().find(text).map(|m| m.as_str())
+}
+
 /// Convert plain text containing URLs into Pango markup with clickable `<a>` tags.
 /// Non-URL text is escaped for markup safety.
 pub(super) fn text_to_markup(text: &str) -> String {

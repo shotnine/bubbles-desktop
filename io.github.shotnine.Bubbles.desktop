@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Bubbles
+Comment=Native iMessage client
+Type=Application
+Exec=bubbles
+Icon=io.github.shotnine.Bubbles
+Terminal=false
+Categories=Network;InstantMessaging;GTK;
+StartupNotify=true
+StartupWMClass=io.github.shotnine.Bubbles

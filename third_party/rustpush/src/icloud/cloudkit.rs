@@ -86,7 +86,7 @@ pub async fn prepare_cloudkit_put(file: impl Read + Send + Sync) -> Result<Prepa
 
 pub struct FetchedRecords {
     pub assets: Vec<AssetGetResponse>, 
-    responses: Vec<ResponseOperation>,
+    pub responses: Vec<ResponseOperation>,
 }
 
 impl FetchedRecords {
@@ -264,6 +264,7 @@ impl SaveRecordOperation {
             save_semantics: Some(if update.is_some() { 3 } else { 2 }),
             record_protection_info_tag: update,
             zone_protection_info_tag: key.zone_protection_tag.clone(),
+            fields_to_delete_if_exist_on_merge: vec![],
         }), tag)
     }
 
@@ -282,6 +283,7 @@ impl SaveRecordOperation {
             save_semantics: Some(if update { 3 } else { 2 }),
             record_protection_info_tag: key.and_then(|k| k.record_prot_tag.clone()),
             zone_protection_info_tag: key.and_then(|k| k.zone_protection_tag.clone()),
+            fields_to_delete_if_exist_on_merge: vec![]
         })
     }
 }
@@ -322,7 +324,7 @@ impl CloudKitOp for FetchRecordOperation {
     fn retrieve_response(response: &cloudkit_proto::ResponseOperation) -> Self::Response {
         let mut clonedresponse = response.clone();
         FetchedRecord {
-            assets: clonedresponse.bundled.take().map(|b| b.requests).unwrap_or_default(),
+            assets: clonedresponse.header.take().map(|b| b.bundled).unwrap_or_default(),
             response: clonedresponse,
         }
     }
@@ -493,7 +495,7 @@ impl<R: CloudKitRecord> CloudKitOp for QueryRecordOperation<R> {
         output.query_retrieve_request = Some(self.0.clone());
     }
     fn retrieve_response(response: &cloudkit_proto::ResponseOperation) -> Self::Response {
-        let extras = response.bundled.clone().map(|a| a.requests).unwrap_or_default();
+        let extras = response.header.clone().map(|a| a.bundled).unwrap_or_default();
         let retrieve = response.query_retrieve_response.clone().expect("No retrieve response??").query_results;
 
         (retrieve.into_iter().filter_map(|r| {
@@ -553,7 +555,7 @@ impl CloudKitOp for FetchRecordChangesOperation {
         output.retrieve_changes_request = Some(self.0.clone());
     }
     fn retrieve_response(response: &cloudkit_proto::ResponseOperation) -> Self::Response {
-        let extras = response.bundled.clone().map(|a| a.requests).unwrap_or_default();
+        let extras = response.header.clone().map(|a| a.bundled).unwrap_or_default();
         (extras, response.retrieve_changes_response.clone().unwrap())
     }
     fn flow_control_key() -> &'static str {
@@ -1371,6 +1373,7 @@ pub struct CloudKitOpenContainer<'t, T: AnisetteProvider> {
     container: &'t CloudKitContainer<'t>,
     pub user_id: String,
     pub client: Arc<CloudKitClient<T>>,
+    // Always lock PasswordManager state first, then these CloudKit container keys, then Keychain state.
     pub keys: DebugMutex<HashMap<String, PCSZoneConfig>>,
     pub database_type: cloudkit_proto::request_operation::header::Database,
 }
@@ -1416,6 +1419,11 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
         }
     }
 
+    pub async fn clear_key_cache(&self) {
+        let mut cached_keys = self.keys.lock().await;
+        cached_keys.clear();
+    }
+
     pub async fn clear_cache_zone_encryption_config(&self, zone: &cloudkit_proto::RecordZoneIdentifier) {
         let mut cached_keys = self.keys.lock().await;
         let zone_name = zone.value.as_ref().unwrap().name().to_string();
@@ -1431,6 +1439,7 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
     }
 
     pub async fn get_zone_encryption_config_sev(&self, zone_ids: &[(cloudkit_proto::RecordZoneIdentifier, Option<ShareInfo>)], client: &KeychainClient<T>, pcs_service: &PCSService<'_>, sync_keychain: bool) -> Result<Vec<Result<PCSZoneConfig, PushError>>, PushError> {
+        // This holds the container keys lock while sync_keychain may take the Keychain state lock. The PasswordManager state lock, when held by the caller, comes before both.
         let mut cached_keys = self.keys.lock().await;
         let mut get_needed = zone_ids.iter().filter(|(zone_id, share)| {
             let zone_name = zone_id.value.as_ref().unwrap().name().to_string();
@@ -1468,7 +1477,7 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
                         let zone_name = zone_id.value.as_ref().unwrap().name().to_string();
                         let service = PCSPrivateKey::get_service_key(client, pcs_service, self.client.config.as_ref()).await?;
                         
-                        info!("Creating zone {} with service key {}", zone_name, encode_hex(&service.key().compress()));
+                        info!("Creating zone {}", zone_name);
 
                         let request = ZoneSaveOperation::new(zone_id.clone(), &[service.key()], pcs_service.global_record)?;
                         let zone = request.0.clone().zone.unwrap();
@@ -1682,7 +1691,6 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
     pub async fn accept_participant(&self, client: &KeychainClient<T>, pcs_service: &PCSService<'_>, invitation: &[u8], share_url: &str) -> Result<(), PushError> {
         let invitation = Invitation::decode(&mut Cursor::new(invitation))?;
 
-        info!("Prot info {}", encode_hex(&invitation.protection_info()));
         let parsed_invitation: PCSShareProtection = rasn::der::decode(invitation.protection_info()).expect("Bad accept protection?");
         let data = client.state.read().await;
         let using_key = parsed_invitation.get_private_key(&*data, pcs_service)?;
@@ -1983,22 +1991,7 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
                         unk1: Some(0)
                     })
                 } else { None },
-                tags: if Op::tags() { vec![
-                    "MisDenyListQueryBlockDev3".to_string(),
-                    "MisDenyListQueryBlockDev5".to_string(),
-                    "MisDenyListSyncBlockTest1".to_string(),
-                    "MisDenyListSyncBlockTest2".to_string(),
-                    "MisDenyListSyncBlockDev1".to_string(),
-                    "MisDenyListQueryBlockDev1".to_string(),
-                    "MisDenyListQueryBlockTest1".to_string(),
-                    "MisDenyListQueryBlockTest2".to_string(),
-                    "MisDenyListQueryBlockDev2".to_string(),
-                    "MisDenyListSyncBlockDev2".to_string(),
-                    "MisDenyListSyncBlockDev5".to_string(),
-                    "MisDenyListSyncBlockDev4".to_string(),
-                    "MisDenyListSyncBlockDev3".to_string(),
-                    "MisDenyListQueryBlockDev4".to_string(),
-                ] } else { vec![] },
+                active_throttling_labels: if Op::tags() { vec![] } else { vec![] },
                 unk2: if Op::is_fetch() { None } else { Some(encode_hex(&sha1(config.get_device_uuid().as_bytes()))) }, // tied to user or device, can be random
                 device_serial: if Op::is_fetch() { None } else { Some(debugmeta.serial_number) },
                 unk3: Some(0),
@@ -2024,6 +2017,19 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
     }
 
     pub async fn perform_operations<Op: CloudKitOp>(&self, session: &CloudKitSession, ops: &[Op], isolation_level: IsolationLevel) -> Result<Vec<Result<Op::Response, PushError>>, PushError> {
+        let mut retries = 0;
+        loop {
+            match self.perform_operations_inner(session, ops, isolation_level).await {
+                Err(PushError::TooManyRequests(Some(retry))) if retries < 3 => {
+                    tokio::time::sleep(Duration::from_secs(retry as u64)).await;
+                    retries += 1;
+                },
+                _t => return _t
+            }
+        }
+    }
+
+    pub async fn perform_operations_inner<Op: CloudKitOp>(&self, session: &CloudKitSession, ops: &[Op], isolation_level: IsolationLevel) -> Result<Vec<Result<Op::Response, PushError>>, PushError> {
         let request_uuids = (0..ops.len()).map(|_| Uuid::new_v4().to_string().to_uppercase()).collect::<Vec<_>>();
         let request = ops.iter().enumerate().map(|(idx, op)| self.build_request(op, self.client.config.as_ref(), idx == 0, idx == ops.len() - 1, request_uuids[idx].clone(), isolation_level)).collect::<Vec<_>>().concat();
 
@@ -2039,8 +2045,9 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
         if response.status().as_u16() == 401 {
             self.client.token_provider.refresh_mme().await?;
         }
-        if response.status().as_u16() == 429 {
-            return Err(PushError::TooManyRequests);
+        if response.status().as_u16() == 429 || response.status().as_u16() == 503 {
+            let retry_after = response.headers().get("retry-after").map(|i| i.to_str().unwrap().parse::<u32>().unwrap());
+            return Err(PushError::TooManyRequests(Some(retry_after.unwrap_or(1))));
         }
         
         let token: Vec<u8> = response.bytes().await?
@@ -2054,6 +2061,11 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
         for request_uuid in request_uuids {
             let op = response.iter().find(|r| r.response.as_ref().unwrap().operation_uuid() == &request_uuid).expect("Operation UUID has no response?");
             let result = op.result.as_ref().expect("No Result?");
+
+            let throttle_configs = op.header.as_ref().map(|i| &i.throttle_configs[..]).unwrap_or(&[]);
+            if !throttle_configs.is_empty() {
+                info!("Throttle configs {throttle_configs:?}");
+            }
             
             responses.push(if result.code() != cloudkit_proto::response_operation::result::Code::Success {
                 Err(PushError::CloudKitError(result.clone()))
@@ -2072,7 +2084,7 @@ impl<'t, T: AnisetteProvider> CloudKitOpenContainer<'t, T> {
     pub async fn get_assets<V: Write + Send + Sync>(&self, responses: &[AssetGetResponse], assets: Vec<(&cloudkit_proto::Asset, V)>) -> Result<(), PushError> {
         let mut requests: HashMap<&String, Vec<(&cloudkit_proto::Asset, V)>> = HashMap::new();
         for asset in assets {
-            requests.entry(asset.0.bundled_request_id.as_ref().expect("No bundled asset!")).or_default().push(asset);
+            requests.entry(asset.0.bundled_request_id.as_ref().ok_or(PushError::NoAsset)?).or_default().push(asset);
         }
         
         let mmcs_config = MMCSConfig {

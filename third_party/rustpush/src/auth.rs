@@ -190,8 +190,19 @@ impl<T: AnisetteProvider> TokenProvider<T> {
     pub async fn refresh_mme(&self) -> Result<(), PushError> {
         let mut mme = self.mme_delegate.lock().await;
 
-        self.require_gsa_token("com.apple.gs.idms.pet").await?;
-        let delegates = login_apple_delegates(&mut *self.account.lock().await, None, &*self.os_config, &[LoginDelegate::MobileMe]).await?;
+        const PET: &str = "com.apple.gs.idms.pet";
+        let held = self.account.lock().await.get_pet();
+        let used = self.require_gsa_token(PET).await?;
+        let mut answer = login_apple_delegates(&mut *self.account.lock().await, None, &*self.os_config, &[LoginDelegate::MobileMe]).await;
+        // BUBBLES PATCH: an older pass may have run out on Apple's side first.
+        // Only a refusal of a new one says anything about the account.
+        if matches!(answer, Err(PushError::UnauthorizedAccountError)) && held.as_ref() == Some(&used) {
+            warn!("Apple refused the held sign-in pass; signing in again once");
+            self.account.lock().await.expire_token(PET);
+            self.require_gsa_token(PET).await?;
+            answer = login_apple_delegates(&mut *self.account.lock().await, None, &*self.os_config, &[LoginDelegate::MobileMe]).await;
+        }
+        let delegates = answer?;
 
         *mme = delegates.mobileme;
         *self.mme_refreshed.lock().await = SystemTime::now();
@@ -394,7 +405,6 @@ pub async fn login_apple_delegates<T: AnisetteProvider>(account: &AppleAccount<T
     let Some(pet) = account.get_pet() else { panic!("No pet!") };
     let Some(spd) = &account.spd else { panic!("No spd!") };
 
-    debug!("Got spd {:?}", spd);
     let adsid = spd.get("adsid").expect("No adsid!").as_string().unwrap();
 
     let username = account.username.as_ref().unwrap();
@@ -816,7 +826,9 @@ impl<S: RequestState> SignedRequest<S> {
             .send().await?)
     }
 
-    pub async fn send_apns(self, aps: &APSConnectionResource, topic: &'static str) -> Result<Vec<u8>, PushError> {
+    // if you call this while you are reading the APS state, it can trigger a APS connection refresh
+    // which will try to write lock the state, which will cause a deadlock
+    pub async fn send_apns_i_am_not_reading_the_aps_state(self, aps: &APSConnectionResource, topic: &'static str) -> Result<Vec<u8>, PushError> {
         let url = get_bag(IDS_BAG, self.bag).await?;
 
         let msg_id = rand::thread_rng().gen::<[u8; 16]>();

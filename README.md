@@ -1,16 +1,31 @@
 # Bubbles
 
+An unofficial iMessage and FaceTime app for the desktop, written in Rust with GTK4 and libadwaita.
 
-<img width="1740" height="645" alt="Photo of the app chat view" src="https://github.com/user-attachments/assets/b2d316ed-bc3b-4a42-b2b5-9e1830449924" />
+This is a fork of [chrispouliot/bubbles](https://github.com/chrispouliot/bubbles), by way of
+[dbp/bubbles](https://github.com/dbp/bubbles). It talks to Apple through
+[rustpush](https://github.com/OpenBubbles/rustpush), the library made by the
+[OpenBubbles](https://github.com/OpenBubbles/openbubbles-app) project. Thank you all: without that work there would be
+nothing here.
 
-A native Linux iMessage client written in Rust with GTK4 / libadwaita based on [OpenBubbles](https://github.com/OpenBubbles/openbubbles-app).
-The app implements the same [rustpush](https://github.com/OpenBubbles/rustpush) for the backend
-as the original OpenBubbles Flutter app and uses the same Hosted Relay or Mac Hardware Token authentication.
+## Before you use it
 
-Implements KDE Status Notifier for tray icon support and background app running without a window (On Gnome, use the Kstatus Notifier / App Indicator extension)
-including red dot icon for new messages.
+- **It is not made or approved by Apple.** Apple can change something at any time and stop it from working, and could
+  act against accounts that use it. Use it at your own risk.
+- You need an Apple ID, and either a hosted relay or a hardware code from a Mac, as with OpenBubbles.
+- Your messages are kept in a database on your computer that is **not encrypted**. The passcode for hidden
+  conversations only guards what the app shows.
+- Logs are in the `logs` folder next to it. They leave out messages and sign-in data, but look through one before you
+  share it.
 
-This was made for my own personal use as I wanted an OpenBubbles client that fit in better on my Linux/Gnome desktop.
+## What this fork adds
+
+- A new interface: pinned chats, photos and link previews, bubble colors and backgrounds, search in everything
+- FaceTime audio and video calls, and voice messages
+- Transcripts of voice messages and videos, made on your computer with [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+- A video player with speeds, captions and a small floating window
+- Lists for codes and spam, muted chats, and hidden chats behind a passcode
+- Export of chats, with their photos and files
 
 ## Develop
 
@@ -34,7 +49,7 @@ OpenSSL, `protobuf` for the prost-build glue).
 
 ## Install (Flatpak)
 
-A flatpak manifest is provided at `io.github.chrispouliot.Bubbles.yml`.
+A flatpak manifest is provided at `io.github.shotnine.Bubbles.yml`.
 Building it produces a self-contained bundle that runs on any Linux
 distribution with the `org.gnome.Platform//50` runtime installed.
 
@@ -67,7 +82,7 @@ exist on Flathub.
 ### Build
 
 ```sh
-flatpak-builder --user --install build-dir io.github.chrispouliot.Bubbles.yml
+flatpak-builder --user --install build-dir io.github.shotnine.Bubbles.yml
 ```
 
 `build-dir` is gitignored. The first build is slow (the `gst-plugins-rs`
@@ -77,21 +92,21 @@ subsequent builds cache and skip rebuilt modules.
 ### Run
 
 ```sh
-flatpak run io.github.chrispouliot.Bubbles
+flatpak run io.github.shotnine.Bubbles
 ```
 
 To verify the bundled `gtk4paintablesink` plugin is discoverable
 (needed for video playback in the lightbox):
 
 ```sh
-flatpak run --command=bash io.github.chrispouliot.Bubbles \
+flatpak run --command=bash io.github.shotnine.Bubbles \
   -c 'gst-inspect-1.0 gtk4paintablesink'
 ```
 
 Element metadata in the output confirms the plugin is wired up. "No
 such element or plugin" means the `.so` didn't land in
 `/app/lib/gstreamer-1.0/`, see the `gst-plugins-rs` module's
-`cargo cinstall` build-commands in `io.github.chrispouliot.Bubbles.yml`
+`cargo cinstall` build-commands in `io.github.shotnine.Bubbles.yml`
 for the `--libdir` fix.
 
 ## Install (NixOS)
@@ -106,7 +121,7 @@ In `flake.nix`:
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    bubbles.url = "github:chrispouliot/bubbles";
+    bubbles.url = "github:shotnine/bubbles-desktop";
   };
 
   outputs = { nixpkgs, bubbles, ... }: {
@@ -143,5 +158,6 @@ the first `nixos-rebuild switch` builds it from source. Expect tens
 of minutes on the first activation; subsequent evaluations reuse
 the local store.
 
+## License
 
-
+[SSPL-1.0](LICENSE), like rustpush. The libraries under `third_party` keep their own licenses.

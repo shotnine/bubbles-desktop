@@ -413,6 +413,15 @@ impl RemoteAnisetteProviderV3 {
             info
         }
     }
+
+    /// BUBBLES PATCH: drop the saved identity, so the next request makes a new one.
+    pub fn forget_identity(&mut self) -> Result<(), AnisetteError> {
+        self.state = None;
+        match fs::remove_file(self.configuration_path.join("state.plist")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl AnisetteProvider for RemoteAnisetteProviderV3 {

@@ -464,6 +464,7 @@ mod extract_target_text_tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         }
     }
 
@@ -878,6 +879,7 @@ mod plan_chat_update_tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         });
 
         assert_rebuild(plan_chat_update_with_attachments(
@@ -936,6 +938,7 @@ mod plan_chat_update_tests {
     fn chip(index: u8, count: usize, my: bool) -> LiveReactionSummary {
         LiveReactionSummary {
             reaction_index: index,
+            detail: None,
             count,
             my_reacted: my,
         }

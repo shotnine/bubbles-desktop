@@ -341,6 +341,16 @@ fn hardware_page(
         });
     }
 
+    // Works without signing in, so it's offered here as well as in the menu.
+    let av_test = gtk::Button::with_label("Camera & Sound Test");
+    av_test.add_css_class("flat");
+    av_test.set_halign(gtk::Align::Center);
+    av_test.connect_clicked(|btn| {
+        let win = btn.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+        crate::ui::av_test::open(None, win.as_ref(), false);
+    });
+    content.append(&av_test);
+
     nav_page("Hardware", &content)
 }
 

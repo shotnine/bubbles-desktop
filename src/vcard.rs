@@ -151,6 +151,32 @@ pub(crate) fn parse_vcard(vcard: &str) -> Option<Contact> {
     })
 }
 
+/// Where a card's picture can be downloaded, when the card only links to it
+/// (as iCloud's do).
+pub(crate) fn photo_url(vcard: &str) -> Option<String> {
+    unfold_vcard(vcard).lines().find_map(|line| {
+        let (header, value) = line.trim().split_once(':')?;
+        let name = header.split(';').next()?.rsplit('.').next()?;
+        (name.eq_ignore_ascii_case("PHOTO") && value.starts_with("https://")).then(|| value.to_string())
+    })
+}
+
+/// The part of the picture chosen on the phone, in its pixels: left, top,
+/// width, height. Apple writes `X-ABCROP-RECTANGLE=ABClipRect_1&0&167&1000&1000&hash`.
+pub(crate) fn photo_crop(vcard: &str) -> Option<(i32, i32, i32, i32)> {
+    unfold_vcard(vcard).lines().find_map(|line| {
+        let (header, _) = line.trim().split_once(':')?;
+        let name = header.split(';').next()?.rsplit('.').next()?;
+        if !name.eq_ignore_ascii_case("PHOTO") {
+            return None;
+        }
+        let rect = header.split(';').find_map(|p| p.strip_prefix("X-ABCROP-RECTANGLE="))?;
+        let mut parts = rect.trim_matches('"').split('&').skip(1).map(|n| n.parse::<i32>());
+        let mut next = || parts.next()?.ok();
+        Some((next()?, next()?, next()?, next()?))
+    })
+}
+
 /// Decode a `PHOTO` value: vCard 3.0 inline base64 (`ENCODING=b`), a vCard 4
 /// `data:` URI, or a local `file://` URI.
 fn photo_bytes(params: &str, value: &str) -> Option<Vec<u8>> {

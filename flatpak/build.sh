@@ -39,17 +39,17 @@ cargo build --release
 # 4. Install binary + desktop integration files.
 install -Dm755 target/release/bubbles \
   /app/bin/bubbles
-install -Dm644 io.github.chrispouliot.Bubbles.desktop \
-  /app/share/applications/io.github.chrispouliot.Bubbles.desktop
-install -Dm644 io.github.chrispouliot.Bubbles.metainfo.xml \
-  /app/share/metainfo/io.github.chrispouliot.Bubbles.metainfo.xml
-install -Dm644 assets/icons/hicolor/scalable/apps/io.github.chrispouliot.Bubbles.svg \
-  /app/share/icons/hicolor/scalable/apps/io.github.chrispouliot.Bubbles.svg
+install -Dm644 io.github.shotnine.Bubbles.desktop \
+  /app/share/applications/io.github.shotnine.Bubbles.desktop
+install -Dm644 io.github.shotnine.Bubbles.metainfo.xml \
+  /app/share/metainfo/io.github.shotnine.Bubbles.metainfo.xml
+install -Dm644 assets/icons/hicolor/scalable/apps/io.github.shotnine.Bubbles.svg \
+  /app/share/icons/hicolor/scalable/apps/io.github.shotnine.Bubbles.svg
 # Rasterized sizes: appstreamcli compose needs a readable raster icon (it can't
 # rely on the host having an SVG loader), and they help non-GNOME environments.
 for sz in 64 128 256; do
-  install -Dm644 "assets/icons/hicolor/${sz}x${sz}/apps/io.github.chrispouliot.Bubbles.png" \
-    "/app/share/icons/hicolor/${sz}x${sz}/apps/io.github.chrispouliot.Bubbles.png"
+  install -Dm644 "assets/icons/hicolor/${sz}x${sz}/apps/io.github.shotnine.Bubbles.png" \
+    "/app/share/icons/hicolor/${sz}x${sz}/apps/io.github.shotnine.Bubbles.png"
 done
 # In-app action icons (splash hero, send button, etc.) are referenced by name
 # at runtime — from_icon_name("empty-state"), from_icon_name("ob-send-symbolic")

@@ -189,7 +189,7 @@ pub enum JoinedOSConfig {
 }
 
 impl JoinedOSConfig {
-    fn config(&self) -> Arc<dyn OSConfig> {
+    pub(crate) fn config(&self) -> Arc<dyn OSConfig> {
         match self {
             Self::MacOS(conf) => conf.clone(),
             Self::Relay(conf) => conf.clone(),
@@ -362,6 +362,86 @@ pub fn config_from_encoded(encoded: Vec<u8>) -> anyhow::Result<JoinedOSConfig> {
     })))
 }
 
+/// A push activation brought over from another app on this computer.
+const PUSH_IMPORT_FILE: &str = "push_import.plist";
+
+#[derive(Serialize, Deserialize)]
+struct ImportedPush {
+    serial: String,
+    push: APSState,
+}
+
+/// An activation already held for this Mac, so Apple needn't be asked for a
+/// new one: from an earlier sign-in here, or imported by [`import_push`].
+pub fn saved_push(path: &str, config: &JoinedOSConfig) -> Option<APSState> {
+    let serial = config.config().get_serial_number();
+    let earlier = read_hardware(path.to_string())
+        .filter(|h| h.os_config.config().get_serial_number() == serial)
+        .map(|h| h.push);
+    let imported = || {
+        plist::from_file::<_, ImportedPush>(Path::new(path).join(PUSH_IMPORT_FILE))
+            .ok()
+            .filter(|i| i.serial == serial)
+            .map(|i| i.push)
+    };
+    earlier.or_else(imported).filter(|p| p.keypair.is_some())
+}
+
+/// Copy the push activation (certificate, its key and token) out of an
+/// OpenBubbles data folder. Only reads `from`; copies nothing else, and
+/// refuses unless the key belongs to the certificate.
+pub fn import_push(from: &Path, to: &Path) -> anyhow::Result<()> {
+    let theirs: SavedHardwareState = plist::from_file(from.join("hw_info.plist"))?;
+    let pair = theirs.push.keypair.as_ref().ok_or_else(|| anyhow!("no push activation there"))?;
+    let serial = theirs.os_config.config().get_serial_number();
+    let alias = format!("activation:{serial}");
+
+    let their_keys: plist::Dictionary = plist::from_file(from.join("keystore.plist"))?;
+    let key = their_keys
+        .get("keys")
+        .and_then(|k| k.as_dictionary())
+        .and_then(|k| k.get(&alias))
+        .ok_or_else(|| anyhow!("the activation key is missing there"))?
+        .clone();
+
+    let ours_path = to.join("keystore.plist");
+    let mut ours: plist::Dictionary = if ours_path.exists() {
+        plist::from_file(&ours_path)?
+    } else {
+        plist::Dictionary::new()
+    };
+    for part in ["keys", "secrets"] {
+        if !ours.contains_key(part) {
+            ours.insert(part.to_string(), plist::Dictionary::new().into());
+        }
+    }
+    ours.get_mut("keys")
+        .and_then(|k| k.as_dictionary_mut())
+        .ok_or_else(|| anyhow!("unreadable keystore.plist"))?
+        .insert(alias, key);
+    // Check the pair on the merged copy before anything is written.
+    let merged = plist_to_buf(&ours)?;
+    init_keystore(SoftwareKeystore {
+        state: plist::from_bytes(&merged)?,
+        update_state: Box::new(|_| {}),
+        encryptor: SoftwareEncryptor(*b"desktopisinsecureyoushouldn'tber"),
+    });
+    let public = keystore::KeystorePublicKey::get_public_key(&pair.private)
+        .map_err(|e| anyhow!("cannot read the activation key: {e}"))?;
+    if public.is_empty() || !pair.cert.windows(public.len()).any(|w| w == public) {
+        return Err(anyhow!("the key does not belong to the certificate"));
+    }
+    crate::persist::write_atomic(&ours_path, &merged)?;
+    let import = ImportedPush { serial, push: theirs.push };
+    crate::persist::write_atomic(&to.join(PUSH_IMPORT_FILE), &plist_to_buf(&import)?)?;
+    Ok(())
+}
+
+/// Ask Apple once for a push certificate, discarding the result (self-test).
+pub async fn test_activation(config: &JoinedOSConfig) -> Result<(), PushError> {
+    rustpush::activate(&*config.config()).await.map(|_| ())
+}
+
 pub async fn setup_push(config: &JoinedOSConfig, identity: &IDSNGMIdentity, state: Option<APSState>, state_path: String) -> (Arc<BufferedApsConn>, Option<PushError>) {
     let state_path = PathBuf::from_str(&state_path).unwrap().join("hw_info.plist");
     let (conn, error) = APSConnectionResource::new(config.config(), state).await;
@@ -469,14 +549,6 @@ async fn get_login_config(conf_dir: &Path, conf: &JoinedOSConfig, conn: &APSConn
     debug!("login client info: require_mac={require_mac}");
 
     conf.get_gsa_config(&*conn.state.read().await, require_mac)
-}
-
-/// Short, non-reversible fingerprint of a secret so two log lines can be
-/// compared ("did the replay use the same bytes the sign-in saved?") without
-/// writing the secret itself to the log.
-fn secret_fingerprint(bytes: &[u8]) -> String {
-    let digest = sha2::Sha256::digest(bytes);
-    digest[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn hash_password(password: &str) -> Vec<u8> {
@@ -605,6 +677,44 @@ pub async fn save_account_session(
     persist_account_session(&conf_dir, &account);
 }
 
+/// Apple's "possible environment mismatch": it refuses most new anisette
+/// identities this way, before it looks at the account or the password.
+const IDENTITY_MISMATCH: i64 = -29004;
+const MAX_IDENTITIES: u32 = 8;
+
+/// The password step, with a new anisette identity each time Apple refuses the
+/// current one. Every other refusal is returned at once, so a wrong password
+/// is never tried twice.
+async fn password_login(
+    account: &mut AppleAccount<DefaultAnisetteProvider>,
+    anisette: &ArcAnisetteClient<DefaultAnisetteProvider>,
+    username: &str,
+    hashed_password: &[u8],
+) -> anyhow::Result<LoginState> {
+    let mut tried = 1;
+    loop {
+        match account.login_email_pass(username, hashed_password).await {
+            Err(rustpush::AppleAuthError::AuthSrpWithMessage(IDENTITY_MISMATCH, message)) => {
+                warn!("Apple refused sign-in identity {tried} of {MAX_IDENTITIES}: {message}");
+                if tried == MAX_IDENTITIES {
+                    return Err(anyhow!(
+                        "Apple refused every new sign-in identity ({IDENTITY_MISMATCH}). \
+                         Your Apple ID is fine; try again later."
+                    ));
+                }
+                tried += 1;
+                {
+                    let mut client = anisette.lock().await;
+                    client.provider.forget_identity()?;
+                    client.expire();
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            other => return Ok(other?),
+        }
+    }
+}
+
 pub async fn try_auth(path: String, conf: &JoinedOSConfig, conn: &APSConnection, anisette: &ArcAnisetteClient<DefaultAnisetteProvider>, creds: Option<(String, String)>) -> anyhow::Result<(Arc<Mutex<AppleAccount<DefaultAnisetteProvider>>>, LoginState)> {
     let conf_dir = PathBuf::from_str(&path).unwrap();
     info!("Here");
@@ -615,25 +725,16 @@ pub async fn try_auth(path: String, conf: &JoinedOSConfig, conn: &APSConnection,
         reset_user(&path);
 
         let hashed_password = hash_password(&password);
-        info!(
-            "Apple ID sign-in with typed password: username={username} password_hash_fp={} len={}",
-            secret_fingerprint(&hashed_password),
-            hashed_password.len()
-        );
+        info!("Apple ID sign-in with typed password");
         (username, hashed_password)
     } else {
         let state = plist::from_file::<_, GSAConfig>(&conf_dir.join("gsa.plist"))?;
         let hashed_password = state.get_password()?;
-        info!(
-            "replaying saved Apple ID login: username={} password_hash_fp={} len={}",
-            state.username,
-            secret_fingerprint(&hashed_password),
-            hashed_password.len()
-        );
+        info!("replaying saved Apple ID login");
         (state.username.clone(), hashed_password)
     };
 
-    let login_state = apple_account.login_email_pass(&result.0, &result.1).await?;
+    let login_state = password_login(&mut apple_account, anisette, &result.0, &result.1).await?;
     if matches!(login_state, LoginState::LoggedIn) {
         persist_account_session(&conf_dir, &apple_account);
     }
@@ -658,12 +759,8 @@ pub async fn reauth(path: String, conf: &JoinedOSConfig, conn: &APSConnection, a
         AppleAccount::new_with_anisette(get_login_config(&conf_dir, conf, conn).await, anisette.clone())?;
 
     let hashed_password = hash_password(password);
-    info!(
-        "Apple ID re-auth with typed password: username={username} password_hash_fp={} len={}",
-        secret_fingerprint(&hashed_password),
-        hashed_password.len()
-    );
-    let login_state = apple_account.login_email_pass(username, &hashed_password).await?;
+    info!("Apple ID re-auth with typed password");
+    let login_state = password_login(&mut apple_account, anisette, username, &hashed_password).await?;
     info!("Apple ID re-auth login state: {login_state:?}");
 
     Ok((Arc::new(Mutex::new(apple_account)), login_state))
@@ -691,12 +788,7 @@ fn write_gsa_credentials(conf_dir: &Path, account: &AppleAccount<DefaultAnisette
         encrypted_password: GSAConfig::encrypt(&saved_hash)?,
         postdata_done: Some(true),
     };
-    info!(
-        "saving Apple ID credentials: username={} password_hash_fp={} len={}",
-        gsa_config.username,
-        secret_fingerprint(&saved_hash),
-        saved_hash.len()
-    );
+    info!("saving Apple ID credentials");
     crate::persist::write_atomic(&conf_dir.join("gsa.plist"), &plist_to_buf(&gsa_config)?)?;
     persist_account_session(conf_dir, account);
     Ok(())
@@ -721,7 +813,6 @@ pub async fn do_login(path: String, account: &Arc<Mutex<AppleAccount<DefaultAnis
     let Some(_pet) = account.get_pet() else { return Err(anyhow!("No pet!")) };
     let Some(spd) = &account.spd else { return Err(anyhow!("No spd!")) };
 
-    debug!("Got spd {:?}", spd);
     let _acname = spd.get("acname").ok_or(anyhow!("No acname!"))?.as_string().unwrap().to_string();
     let dsid = spd.get("DsPrsId").ok_or(anyhow!("No dsid!"))?.as_unsigned_integer().unwrap().to_string();
     let adsid = spd.get("adsid").ok_or(anyhow!("No adsid!"))?.as_string().unwrap();
@@ -971,7 +1062,6 @@ pub fn clear_session(path: &str) {
         "id.plist",
         "gsa.plist",
         "account_session.dat",
-        "keystore.plist",
         "keychain.plist",
         "statuskit.plist",
         "findmy.plist",
@@ -983,6 +1073,29 @@ pub fn clear_session(path: &str) {
         let _ = std::fs::remove_file(dir.join(f));
     }
     let _ = std::fs::remove_dir_all(dir.join("anisette_test"));
+    if let Err(e) = keep_activation_only(&dir) {
+        log::warn!("sign-out: could not tidy the keystore, removing it: {e:#}");
+        let _ = std::fs::remove_file(dir.join("keystore.plist"));
+    }
+}
+
+/// Drop every key but the push activation's. The activation belongs to this
+/// computer, not to the account, and an imported one can't be had again from
+/// Apple, so signing out keeps it (and `push_import.plist`).
+fn keep_activation_only(dir: &Path) -> anyhow::Result<()> {
+    let path = dir.join("keystore.plist");
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut store: plist::Dictionary = plist::from_file(&path)?;
+    if let Some(keys) = store.get_mut("keys").and_then(|k| k.as_dictionary_mut()) {
+        keys.retain(|alias, _| alias.starts_with("activation:"));
+    }
+    if store.contains_key("secrets") {
+        store.insert("secrets".into(), plist::Dictionary::new().into());
+    }
+    crate::persist::write_atomic(&path, &plist_to_buf(&store)?)?;
+    Ok(())
 }
 
 pub async fn register_ids(path: String, config: &JoinedOSConfig, aps: &APSConnection, identity: &IDSNGMIdentity, mut users: Vec<IDSUser>) -> anyhow::Result<(Option<Vec<IDSUser>>, Option<SupportAlert>)> {
@@ -1067,7 +1180,7 @@ mod account_session_tests {
             "com.apple.gs.idms.pet".to_string(),
             rustpush::SessionToken {
                 token: "pet-secret".into(),
-                expiration_ms: now_ms + 60_000,
+                expiration_ms: now_ms + 300_000,
             },
         );
         tokens.insert(
@@ -1126,6 +1239,29 @@ mod account_session_tests {
         std::fs::write(&session_file, b"session").unwrap();
         clear_session(&path);
         assert!(!session_file.exists());
+    }
+
+    #[test]
+    fn signing_out_keeps_the_activation_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut keys = plist::Dictionary::new();
+        keys.insert("activation:SERIAL".into(), "a".into());
+        keys.insert("ids:someone".into(), "b".into());
+        let mut secrets = plist::Dictionary::new();
+        secrets.insert("password".into(), "c".into());
+        let mut store = plist::Dictionary::new();
+        store.insert("keys".into(), keys.into());
+        store.insert("secrets".into(), secrets.into());
+        plist::to_file_xml(dir.path().join("keystore.plist"), &store).unwrap();
+        std::fs::write(dir.path().join(PUSH_IMPORT_FILE), b"push").unwrap();
+        std::fs::write(dir.path().join("id.plist"), b"id").unwrap();
+        clear_session(dir.path().to_str().unwrap());
+        let left: plist::Dictionary = plist::from_file(dir.path().join("keystore.plist")).unwrap();
+        let keys: Vec<_> = left["keys"].as_dictionary().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["activation:SERIAL"]);
+        assert!(left["secrets"].as_dictionary().unwrap().is_empty());
+        assert!(dir.path().join(PUSH_IMPORT_FILE).exists());
+        assert!(!dir.path().join("id.plist").exists());
     }
 
     #[test]

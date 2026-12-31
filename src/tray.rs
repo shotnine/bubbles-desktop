@@ -25,7 +25,7 @@ use ksni::blocking::TrayMethods;
 /// shell can't resolve a sandboxed theme path, so we hand it raw pixels).
 ///
 /// This is a dedicated copy kept outside the hicolor theme: the dock/launcher
-/// icon is intentionally smaller (see `assets/icons/.../io.github.chrispouliot.Bubbles.svg`
+/// icon is intentionally smaller (see `assets/icons/.../io.github.shotnine.Bubbles.svg`
 /// for the padded variant) so it doesn't visually dominate, but the tray needs
 /// to stay at full visual weight — the system tray scales icons down to ~16-22px
 /// and a padded 80% icon would render as a tiny dot of blue.
@@ -36,6 +36,7 @@ static TRAY: OnceLock<ksni::blocking::Handle<ObTray>> = OnceLock::new();
 
 enum TrayEvent {
     Activate,
+    Restart,
     Quit,
 }
 
@@ -43,12 +44,15 @@ struct ObTray {
     icon: Vec<ksni::Icon>,
     icon_badged: Vec<ksni::Icon>,
     unread: bool,
+    /// The picture of the hop to show right now, if one is under way.
+    frame: Option<usize>,
+    hop: Vec<ksni::Icon>,
     tx: async_channel::Sender<TrayEvent>,
 }
 
 impl ksni::Tray for ObTray {
     fn id(&self) -> String {
-        "io.github.chrispouliot.Bubbles".into()
+        "io.github.shotnine.Bubbles".into()
     }
 
     fn title(&self) -> String {
@@ -58,7 +62,9 @@ impl ksni::Tray for ObTray {
     /// Swap the whole icon to a pre-badged variant when unread — more reliable
     /// across tray hosts than `overlay_icon_pixmap`, which some ignore.
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        if self.unread {
+        if let Some(icon) = self.frame.and_then(|i| self.hop.get(i)) {
+            vec![icon.clone()]
+        } else if self.unread {
             self.icon_badged.clone()
         } else {
             self.icon.clone()
@@ -84,6 +90,14 @@ impl ksni::Tray for ObTray {
             }
             .into(),
             StandardItem {
+                label: "Restart".into(),
+                activate: Box::new(|t: &mut ObTray| {
+                    let _ = t.tx.send_blocking(TrayEvent::Restart);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Quit".into(),
                 activate: Box::new(|t: &mut ObTray| {
                     let _ = t.tx.send_blocking(TrayEvent::Quit);
@@ -103,14 +117,97 @@ pub fn set_unread(on: bool) {
     }
 }
 
+/// A new message: the icon hops and wiggles for a moment. Not when animations
+/// are off in the system's settings.
+pub fn hop() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let Some(handle) = TRAY.get() else { return };
+    if !gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
+        return;
+    }
+    let mine = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
+    let handle = handle.clone();
+    std::thread::spawn(move || {
+        for frame in (0..FRAMES).map(Some).chain([None]) {
+            // Another message came: its own hop takes over.
+            if LATEST.load(Ordering::Relaxed) != mine {
+                return;
+            }
+            handle.update(move |t: &mut ObTray| t.frame = frame);
+            std::thread::sleep(FRAME_TIME);
+        }
+    });
+}
+
+const FRAMES: usize = 36;
+const FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// Three hops, each lower than the last, tilting left and right, with the
+/// unread dot on.
+fn hop_frames() -> Vec<ksni::Icon> {
+    let Some((w, h, mut icon)) = load_rgba(ICON_PNG) else { return vec![] };
+    stamp_dot(w, h, &mut icon);
+    const SIZE: i32 = 64;
+    (0..FRAMES)
+        .map(|i| {
+            let t = i as f32 / FRAMES as f32 * 3.0;
+            let strength = 1.0 - t / 3.0;
+            let up = (t.fract() * std::f32::consts::PI).sin() * strength;
+            let tilt = (t * std::f32::consts::TAU).sin() * 0.32 * strength;
+            // Smaller while moving, so that it stays inside its square.
+            // How far the tilted rounded square reaches from its middle.
+            let reach = 0.28 * (tilt.cos() + tilt.sin().abs()) + 0.22;
+            let scale = (1.0 - 0.36 * up - 0.06 * strength).min((0.49 - up * 0.16) / reach);
+            rgba_to_icon(SIZE, SIZE, &moved(w, h, &icon, SIZE, scale, tilt, up * 0.16))
+        })
+        .collect()
+}
+
+/// The picture scaled, turned (radians) and raised (as a share of its height),
+/// on a transparent square of `size`.
+fn moved(w: i32, h: i32, rgba: &[u8], size: i32, scale: f32, turn: f32, raise: f32) -> Vec<u8> {
+    let (sin, cos) = turn.sin_cos();
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            // Four looks per pixel keep the edges smooth.
+            let mut sum = [0f32; 4];
+            for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                let px = (x as f32 + ox) / size as f32 - 0.5;
+                let py = (y as f32 + oy) / size as f32 - 0.5 + raise;
+                let sx = ((px * cos + py * sin) / scale + 0.5) * w as f32;
+                let sy = ((py * cos - px * sin) / scale + 0.5) * h as f32;
+                if sx >= 0.0 && sy >= 0.0 && (sx as i32) < w && (sy as i32) < h {
+                    let at = ((sy as i32 * w + sx as i32) * 4) as usize;
+                    let alpha = f32::from(rgba[at + 3]);
+                    for c in 0..3 {
+                        sum[c] += f32::from(rgba[at + c]) * alpha;
+                    }
+                    sum[3] += alpha;
+                }
+            }
+            for c in 0..3 {
+                out.push(if sum[3] > 0.0 { (sum[c] / sum[3]) as u8 } else { 0 });
+            }
+            out.push((sum[3] / 4.0) as u8);
+        }
+    }
+    out
+}
+
 /// Start the tray and wire it to `window`: close-to-tray, left-click / "Open"
 /// to raise + focus, "Quit" to exit. Call once after the main window is built.
-pub fn install(app: &adw::Application, window: &adw::ApplicationWindow) {
+///
+/// `wait_for_host`: at login the panel may not be up yet; keep the tray item and
+/// let it appear when the panel does, instead of giving up. Returns whether the
+/// tray is running.
+pub fn install(app: &adw::Application, window: &adw::ApplicationWindow, wait_for_host: bool) -> bool {
     let (base, badged) = match load_icons() {
         Some(icons) => icons,
         None => {
             log::warn!("tray: could not decode app icon; tray disabled");
-            return;
+            return false;
         }
     };
 
@@ -119,20 +216,22 @@ pub fn install(app: &adw::Application, window: &adw::ApplicationWindow) {
         icon: base,
         icon_badged: badged,
         unread: false,
+        frame: None,
+        hop: hop_frames(),
         tx,
     };
 
     // Flatpak (and other sandboxes) can't own the spec's well-known bus name.
-    let spawned = if std::path::Path::new("/.flatpak-info").exists() {
-        tray.disable_dbus_name(true).spawn()
-    } else {
-        tray.spawn()
-    };
+    let sandboxed = std::path::Path::new("/.flatpak-info").exists();
+    let spawned = tray
+        .disable_dbus_name(sandboxed)
+        .assume_sni_available(wait_for_host)
+        .spawn();
     let handle = match spawned {
         Ok(h) => h,
         Err(e) => {
             log::warn!("tray: StatusNotifier host unavailable: {e}");
-            return;
+            return false;
         }
     };
     let _ = TRAY.set(handle);
@@ -156,10 +255,12 @@ pub fn install(app: &adw::Application, window: &adw::ApplicationWindow) {
                     win.set_visible(true);
                     win.present();
                 }
+                TrayEvent::Restart => crate::restart::request(&app),
                 TrayEvent::Quit => app.quit(),
             }
         }
     });
+    true
 }
 
 /// Decode the embedded PNG into (base, badged) ARGB32 pixmaps.
@@ -215,8 +316,8 @@ fn rgba_to_icon(w: i32, h: i32, rgba: &[u8]) -> ksni::Icon {
 
 /// Stamp a white-ringed red dot into the bottom-right corner (in place, RGBA).
 fn stamp_dot(w: i32, h: i32, rgba: &mut [u8]) {
-    let radius = (w.min(h) as f32 * 0.26) as i32;
-    let margin = w.min(h) / 16;
+    let radius = (w.min(h) as f32 * 0.18) as i32;
+    let margin = w.min(h) / 32;
     let cx = w - radius - margin;
     let cy = h - radius - margin;
     let ring = radius as f32 + 1.5;
@@ -238,5 +339,28 @@ fn stamp_dot(w: i32, h: i32, rgba: &mut [u8]) {
                 rgba[idx + 3] = 0xff;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hop_moves_stays_inside_and_ends_at_rest() {
+        let frames = hop_frames();
+        assert_eq!(frames.len(), FRAMES);
+        // BUBBLES_HOP=file.rgba: the frames in a row, to look at.
+        if let Ok(path) = std::env::var("BUBBLES_HOP") {
+            let argb: Vec<u8> = frames.iter().flat_map(|f| f.data.clone()).collect();
+            std::fs::write(path, argb).unwrap();
+        }
+        for f in &frames {
+            // Nothing solid at the border: the icon isn't cut off.
+            let solid = |x: i32, y: i32| f.data[((y * f.width + x) * 4) as usize] > 200;
+            let top_or_sides = (0..f.width).filter(|i| solid(*i, 0) || solid(0, *i) || solid(f.width - 1, *i)).count();
+            assert_eq!(top_or_sides, 0);
+        }
+        assert!(frames.windows(2).all(|w| w[0].data != w[1].data));
     }
 }

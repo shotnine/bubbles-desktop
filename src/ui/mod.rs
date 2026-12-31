@@ -30,11 +30,23 @@ use rustpush::{Reaction, ReactMessageType};
 
 mod avatar;
 mod pending;
+mod pins;
+mod style;
+mod looks;
+mod reactions;
 mod plan;
 mod chips;
 mod builder;
 mod media;
+mod audio;
+mod floating;
+mod hidden;
+mod playback;
+mod rotated;
 mod chat_list;
+mod dates;
+mod desktop_notify;
+mod export_dialog;
 mod link_preview;
 mod messaging;
 mod send;
@@ -42,7 +54,10 @@ mod notifications;
 mod helpers;
 mod text_format;
 mod avatar_edit;
+pub mod av_test;
+mod calls;
 mod keychain;
+mod library;
 
 #[allow(unused_imports)]
 pub use plan::{ChatUpdatePlan, ChipChange, ReceiptAction, plan_chat_update};
@@ -73,9 +88,9 @@ const NOTIFICATION_DEBOUNCE: std::time::Duration = std::time::Duration::from_mil
 const NOTIFICATION_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Callback type for the reaction emoji picker: receives the target message
-/// GUID, the reaction index (0-5), and the target message's text (for the
+/// GUID, what was picked, and the target message's text (for the
 /// wire-level `ams` field).
-type ReactionHandler = dyn Fn(String, usize, String);
+type ReactionHandler = dyn Fn(String, reactions::Picked, String);
 
 /// Callback type for the "Edit" menu option on own messages: receives the
 /// target message GUID and the current text. The handler is responsible for
@@ -112,6 +127,13 @@ pub(super) const PAGE_SIZE: i64 = 20;
 pub(super) const UNREAD_DIVIDER_TTL_SECS: u64 = 4;
 
 const CSS: &str = "
+.search-row { padding: 6px 8px; margin: 0 4px; font-weight: normal; }
+.search-more { margin: 0 12px; }
+.search-icon { border-radius: 8px; background-color: alpha(currentColor, 0.08); }
+.media-tile { border-radius: 6px; background-color: alpha(currentColor, 0.08); }
+.media-grid { background: none; padding: 6px; }
+.media-grid > child { padding: 2px; }
+.cloud-file { border-radius: 16px; font-weight: normal; }
 .unread-badge {
   background-color: @accent_bg_color;
   color: @accent_fg_color;
@@ -165,7 +187,7 @@ const CSS: &str = "
 /* Empty-state illustration: double the default AdwStatusPage icon size
    (128px) so the artwork reads as a proper hero graphic, not an icon. */
 statuspage.empty-hero > scrolledwindow > viewport > box > clamp > box > .icon {
-  -gtk-icon-size: 256px;
+  -gtk-icon-size: 168px;
 }
 /* Hide the built-in pencil/edit icon on AdwEntryRow — the rows are clearly
    editable, and the icon is a hard-coded widget in the template with no
@@ -211,18 +233,24 @@ row.entry image.edit-icon {
   animation: bubble-appear 0.2s ease-out;
 }
 
-/* Reaction chips on message bubbles. Both reaction types use the same
-   light grey pill — visible against both the grey incoming bubble and the
-   blue sent bubble, and gives every emoji (including the red ‼) a
-   neutral background to read clearly against. */
+/* Reactions on message bubbles: grey from others, blue from me, with a rim
+   that sets them off from the bubble under them. */
 .reaction-chip,
 .reaction-chip-self {
   font-size: 0.9em;
-  padding: 3px 8px;
-  border-radius: 12px;
-  background-color: #f0f0f3;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 2px solid @window_bg_color;
+  background-color: #e7e7ea;
   color: #161616;
 }
+/* Mine, as on the phone. */
+.reaction-chip-self {
+  background-color: #1b7ffb;
+  color: #ffffff;
+}
+popover.message-menu button { min-height: 36px; }
+popover.message-menu button.circular { min-width: 38px; min-height: 38px; }
 
 /* iMessage rich link (sender-generated preview) card. */
 .link-preview {
@@ -237,8 +265,6 @@ row.entry image.edit-icon {
 }
 .link-preview-thumb {
   border-radius: 8px;
-  min-width: 224px;
-  min-height: 280px;
   background-color: alpha(currentColor, 0.08);
 }
 .link-preview-title {
@@ -257,8 +283,6 @@ row.entry image.edit-icon {
 }
 .link-preview-thumb-fallback {
   border-radius: 8px;
-  min-width: 224px;
-  min-height: 280px;
   background-color: alpha(currentColor, 0.08);
   color: alpha(currentColor, 0.5);
 }
@@ -337,7 +361,21 @@ struct Ui {
     notify: async_channel::Sender<RecvEvent>,
     split: adw::NavigationSplitView,
     content_page: adw::NavigationPage,
+    /// The open chat's face, over its name in the header.
+    header_face: gtk::Box,
+    /// The sidebar's floating bars; its list leaves room for them.
+    sidebar_bars: adw::ToolbarView,
+    pins: Rc<RefCell<pins::PinState>>,
+    recording: Rc<RefCell<audio::Recording>>,
+    /// Takes the composer's place while a voice message is recorded.
+    recording_bar: gtk::Box,
+    compose: gtk::Box,
+    /// The progress of the export under way.
+    export_running: Rc<RefCell<Option<adw::Dialog>>>,
     rename_button: gtk::Button,
+    /// Audio and video call buttons for the open chat.
+    call_buttons: gtk::Box,
+    calls: Rc<calls::Calls>,
     // The sidebar: a ListView over `chat_model` (one BoxedAnyObject holding a
     // ChatSummary per chat, in `chats` order). It only builds rows that are
     // on screen, so ~1,500 chats show as fast as 20.
@@ -345,12 +383,30 @@ struct Ui {
     chat_model: gtk::gio::ListStore,
     chat_selection_model: gtk::SingleSelection,
     chats: Rc<RefCell<Vec<ChatSummary>>>,
+    /// Those among them in the list that is open, as the sidebar has them.
+    shown: Rc<RefCell<Vec<ChatSummary>>>,
+    folder: Rc<Cell<crate::filter::Folder>>,
+    folder_action: gtk::gio::SimpleAction,
+    /// The lists in the filter menu, as labelled and by name.
+    lists: Rc<RefCell<Vec<(String, &'static str)>>>,
+    search_field: gtk::SearchEntry,
+    /// The passcode was given, and nothing locked the hidden chats since.
+    hidden_open: Rc<Cell<bool>>,
+    hidden_draft: Rc<RefCell<Option<(i64, String)>>>,
+    passcode_dialog: Rc<RefCell<Option<adw::Dialog>>>,
+    /// Counts the times the window lost or got back the focus.
+    away: Rc<Cell<u64>>,
+    filter_menu: gtk::gio::Menu,
+    filter_button: gtk::MenuButton,
+    sidebar_page: adw::NavigationPage,
     // BoxedAnyObjects currently in `chat_model`, parallel to `chats`. Reused
     // across refreshes so unchanged rows keep their widget and avatar.
     chat_objects: Rc<RefCell<Vec<glib::BoxedAnyObject>>>,
     chat_paint_pending: Rc<Cell<bool>>,
     msg_container: gtk::Box,
     scroller: gtk::ScrolledWindow,
+    /// The chat's background.
+    wall: gtk::Picture,
     client: ImClient,
     connection: Connection,
     handles: Vec<String>,
@@ -358,6 +414,20 @@ struct Ui {
     open_summary: Rc<RefCell<Option<ChatSummary>>>,
     // Pagination state for the open chat.
     page_oldest: Rc<RefCell<Option<(i64, i64)>>>,
+    /// Set while an old part of the chat is shown that ends before now.
+    page_newest: Rc<RefCell<Option<(i64, i64)>>>,
+    latest_pill: gtk::Button,
+    /// More of what comes after `page_newest` is on its way.
+    newer_loading: Rc<Cell<bool>>,
+    /// The next refresh adds to the end without following it.
+    reading_on: Rc<Cell<bool>>,
+    /// The next refresh of the open chat draws everything again.
+    force_rebuild: Rc<Cell<bool>>,
+    /// Attachments already asked for from iCloud in this run.
+    cloud_asked: Rc<RefCell<HashSet<String>>>,
+    /// The open "Photos, Links & Files" dialog.
+    library: Rc<RefCell<Option<adw::Dialog>>>,
+    library_button: gtk::Button,
     page_has_more: Rc<RefCell<bool>>,
     page_loading: Rc<RefCell<bool>>,
     // First-unread anchor for the open chat: (guid, date). The divider is placed
@@ -408,6 +478,8 @@ struct Ui {
     // withdraw it once the chat is read — including reads synced from another
     // device, which clear unread without us opening the chat here.
     notified_chats: Rc<RefCell<HashSet<i64>>>,
+    /// Those among them about a note to oneself, which never counts as unread.
+    notified_notes: Rc<RefCell<HashSet<i64>>>,
     // Debounce registry for pending notifications.
     pending_notifications: Rc<RefCell<pending::PendingNotifications>>,
     // Cleared once on the first chat load, to sweep stale notifications left in
@@ -593,6 +665,7 @@ impl CatchUp {
     }
 }
 
+
 pub fn enter_messaging(
     nav: &adw::NavigationView,
     backend: &Arc<dyn Backend>,
@@ -634,6 +707,7 @@ pub fn enter_messaging(
     // GTK's built-in emoji picker: a dim emoji glyph inside the entry (right
     // side) that opens the chooser and inserts into the text — functional.
     entry.set_show_emoji_icon(true);
+    entry.set_has_frame(false);
     // Gaining focus on the compose box is the reliable signal that the user
     // just clicked into it (the entry's own GestureClick swallows the event
     // for cursor placement, so a Bubble-phase gesture never sees it). Drop
@@ -645,16 +719,27 @@ pub fn enter_messaging(
     // Hamburger menu at the end of the sidebar header.
     let main_menu = gtk::gio::Menu::new();
     main_menu.append(Some("Mark All as Read"), Some("menu.mark-all-read"));
+    main_menu.append(Some("Export All Chats…"), Some("menu.export-all"));
+    main_menu.append(Some("FaceTime"), Some("menu.facetime"));
+    main_menu.append(Some("Camera & Sound Test"), Some("menu.av-test"));
     main_menu.append(Some("Preferences"), Some("menu.preferences"));
     main_menu.append(Some("About"), Some("menu.about"));
+    // Closing the window only hides it; this really stops the app.
+    let quit_section = gtk::gio::Menu::new();
+    quit_section.append(Some("Restart Bubbles"), Some("menu.restart"));
+    quit_section.append(Some("Quit Bubbles"), Some("menu.quit"));
+    main_menu.append_section(None, &quit_section);
     let menu_button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .tooltip_text("Main Menu")
         .menu_model(&main_menu)
+        .css_classes(["glass"])
+        .valign(gtk::Align::Center)
+        .margin_start(6)
         .build();
-    // Plus button for new chat at the start of the sidebar header.
-    let plus_button = gtk::Button::from_icon_name("list-add-symbolic");
-    plus_button.add_css_class("flat");
+    // New chat, beside the search field at the bottom of the sidebar.
+    let plus_button = gtk::Button::from_icon_name("document-edit-symbolic");
+    plus_button.add_css_class("glass");
     plus_button.set_tooltip_text(Some("New Chat"));
     // iCloud sync status at the bottom of the sidebar, like Messages on a
     // Mac: a one-line label over a progress bar, hidden unless a sync is
@@ -718,13 +803,51 @@ pub fn enter_messaging(
         });
     }
 
-    let sidebar = page(
+    // Search field above the list; results take the list's place.
+    let search_field = gtk::SearchEntry::builder()
+        .placeholder_text("Search")
+        .search_delay(150)
+        .hexpand(true)
+        .css_classes(["glass", "search-glass"])
+        .build();
+    let search_results = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let sidebar_stack = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .transition_duration(180)
+        .build();
+    sidebar_stack.add_named(&scrolled(&chat_list), Some("chats"));
+    sidebar_stack.add_named(&scrolled(&search_results), Some("results"));
+    let search_line = gtk::Box::builder()
+        .spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(8)
+        .margin_bottom(12)
+        .build();
+    search_line.append(&search_field);
+    search_line.append(&plus_button);
+    let sidebar_bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar_bottom.append(&sync_status);
+    sidebar_bottom.append(&search_line);
+
+    let filter_menu = gtk::gio::Menu::new();
+    let filter_button = gtk::MenuButton::builder()
+        .icon_name("ob-filter-symbolic")
+        .tooltip_text("Filter Messages")
+        .menu_model(&filter_menu)
+        .css_classes(["glass"])
+        .valign(gtk::Align::Center)
+        .build();
+    let (sidebar, sidebar_bars) = page(
         "Messages",
-        &scrolled(&chat_list),
-        Some(sync_status.upcast_ref()),
-        Some(plus_button.upcast_ref()),
+        &sidebar_stack,
+        Some(sidebar_bottom.upcast_ref()),
         Some(menu_button.upcast_ref()),
+        Some(filter_button.upcast_ref()),
+        None,
     );
+    sidebar_bars.bind_property("top-bar-height", &search_results, "margin-top").sync_create().build();
+    sidebar_bars.bind_property("bottom-bar-height", &search_results, "margin-bottom").sync_create().build();
 
     // --- content (persistent timeline + compose) ---
     let msg_container = gtk::Box::builder()
@@ -780,30 +903,55 @@ pub fn enter_messaging(
     unread_pill.add_css_class("unread-pill");
 
     let msg_overlay = gtk::Overlay::new();
-    msg_overlay.set_child(Some(&msg_scroller));
+    let (over_wall, wall) = looks::behind(&msg_scroller);
+    msg_overlay.set_child(Some(&over_wall));
     msg_overlay.add_overlay(&unread_pill);
+    // Shown while an old part of the chat is open.
+    let latest_pill = gtk::Button::builder()
+        .label("Newest messages ↓")
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::End)
+        .margin_bottom(10)
+        .visible(false)
+        .css_classes(["osd", "pill", "unread-pill"])
+        .build();
+    apply_text_scale(&latest_pill, 12.0);
+    msg_overlay.add_overlay(&latest_pill);
 
-    let attach = gtk::Button::from_icon_name("text-x-generic-symbolic");
-    attach.add_css_class("flat");
+    let attach = gtk::Button::from_icon_name("list-add-symbolic");
+    attach.add_css_class("glass");
+    attach.set_valign(gtk::Align::Center);
     attach.set_tooltip_text(Some("Attach a file"));
     // `entry` is created up top (right after `chat_list`) so the chat-list
     // and message-container click handlers can reach it.
     let send = gtk::Button::from_icon_name("ob-send-symbolic");
     send.add_css_class("circular");
-    send.add_css_class("suggested-action");
+    send.add_css_class("send");
+    send.set_valign(gtk::Align::Center);
     send.set_tooltip_text(Some("Send"));
 
     let compose = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(8)
-        .margin_end(8)
+        .spacing(8)
+        .margin_top(8)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
         .build();
+    let compose_pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    compose_pill.add_css_class("glass");
+    compose_pill.add_css_class("compose-pill");
+    compose_pill.append(&entry);
+    // The microphone is where the send button comes up once there is text.
+    let mic = gtk::Button::from_icon_name("audio-input-microphone-symbolic");
+    mic.set_css_classes(&["circular", "flat", "mic"]);
+    mic.set_valign(gtk::Align::Center);
+    mic.set_tooltip_text(Some("Record a Voice Message"));
+    let ends = gtk::Overlay::builder().child(&mic).build();
+    ends.add_overlay(&send);
+    compose_pill.append(&ends);
     compose.append(&attach);
-    compose.append(&entry);
-    compose.append(&send);
+    compose.append(&compose_pill);
 
     // Pending-attachment chip row: icon + file name + close button.
     let pending_chip = gtk::Box::builder()
@@ -826,6 +974,30 @@ pub fn enter_messaging(
     pending_chip_close.set_focus_on_click(false);
     pending_chip.append(&pending_chip_close);
 
+    // The send button is there only when there is something to send.
+    {
+        let (send, entry, chip, mic) = (send.clone(), entry.clone(), pending_chip.clone(), mic.clone());
+        let arm = Rc::new(move || {
+            let armed = !entry.text().trim().is_empty() || chip.get_visible();
+            send.set_can_target(armed);
+            mic.set_opacity(if armed { 0.0 } else { 1.0 });
+            mic.set_sensitive(!armed);
+            if armed {
+                send.add_css_class("armed");
+            } else {
+                send.remove_css_class("armed");
+            }
+        });
+        arm();
+        let arm2 = arm.clone();
+        pending_chip.connect_visible_notify(move |_| arm2());
+        compose_pill.connect_map({
+            let arm = arm.clone();
+            move |_| arm()
+        });
+        send_arming(&compose_pill, arm);
+    }
+
     // "Replying to …" bar: shown while the next send is an inline reply.
     // Who, in the accent colour, over a one-line taste of their message.
     let reply_chip = gtk::Box::builder()
@@ -837,6 +1009,7 @@ pub fn enter_messaging(
         .margin_bottom(2)
         .visible(false)
         .build();
+    reply_chip.add_css_class("glass");
     reply_chip.add_css_class("reply-banner");
     let reply_chip_lines = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -872,6 +1045,16 @@ pub fn enter_messaging(
     compose_outer.append(&reply_chip);
     compose_outer.append(&pending_chip);
     compose_outer.append(&compose);
+    let recording_bar = gtk::Box::builder()
+        .spacing(8)
+        .margin_top(8)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .visible(false)
+        .css_classes(["glass", "compose-pill"])
+        .build();
+    compose_outer.append(&recording_bar);
     // Hidden until a chat is opened — the compose bar only makes sense
     // when the user is inside a conversation.
     compose_outer.set_visible(false);
@@ -881,6 +1064,49 @@ pub fn enter_messaging(
     let rename_button = gtk::Button::from_icon_name("document-edit-symbolic");
     rename_button.set_tooltip_text(Some("Rename conversation"));
     rename_button.set_sensitive(false);
+    let call_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    call_buttons.set_sensitive(false);
+    let header_end = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    header_end.add_css_class("glass");
+    header_end.set_valign(gtk::Align::Center);
+    header_end.append(&call_buttons);
+    let library_button = gtk::Button::from_icon_name("image-x-generic-symbolic");
+    library_button.set_tooltip_text(Some("Photos, Links & Files"));
+    library_button.set_sensitive(false);
+    let date_button = gtk::MenuButton::builder()
+        .icon_name("x-office-calendar-symbolic")
+        .tooltip_text("Go to Date")
+        .build();
+    header_end.append(&date_button);
+    header_end.append(&library_button);
+    header_end.append(&rename_button);
+
+    // Whose chat it is: their face over their name. Opens the same page as the
+    // photos button.
+    let header_face = gtk::Box::builder().halign(gtk::Align::Center).build();
+    let header_name = gtk::Label::builder()
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .single_line_mode(true)
+        .css_classes(["glass", "chat-heading-name"])
+        .halign(gtk::Align::Center)
+        .build();
+    let heading_lines = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    heading_lines.set_margin_top(4);
+    heading_lines.append(&header_face);
+    heading_lines.append(&header_name);
+    let heading = gtk::Button::builder()
+        .child(&heading_lines)
+        .css_classes(["flat", "chat-heading"])
+        .sensitive(false)
+        .build();
+    library_button.bind_property("sensitive", &heading, "sensitive").sync_create().build();
+    // Neither means anything until a chat is open.
+    library_button.bind_property("sensitive", &heading, "visible").sync_create().build();
+    library_button.bind_property("sensitive", &header_end, "visible").sync_create().build();
+    {
+        let library_button = library_button.clone();
+        heading.connect_clicked(move |_| library_button.emit_clicked());
+    }
 
     // Empty-state illustration shown in the content pane before any chat is
     // opened. Sits behind the same content page as the timeline, swapped in via
@@ -892,7 +1118,10 @@ pub fn enter_messaging(
         .description("Pick a conversation from the sidebar to start messaging.")
         .build();
     empty_state.add_css_class("empty-hero");
-    let content_stack = gtk::Stack::new();
+    let content_stack = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .transition_duration(200)
+        .build();
     content_stack.add_named(&empty_state, Some("empty"));
     content_stack.add_named(&msg_overlay, Some("chat"));
     content_stack.set_visible_child_name("empty");
@@ -903,23 +1132,36 @@ pub fn enter_messaging(
     reg_banner.set_revealed(false);
     let sync_banner = adw::Banner::new("");
     sync_banner.set_revealed(false);
-    let content_body = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .build();
-    content_body.append(&sync_banner);
-    content_body.append(&reg_banner);
-    content_body.append(&content_stack);
-
-    let content_page = page(
-        "Select a chat",
-        &content_body,
+    let (content_page, content_bars) = page(
+        "Bubbles",
+        &content_stack,
         Some(compose_outer.upcast_ref()),
         None,
-        Some(rename_button.upcast_ref()),
+        Some(header_end.upcast_ref()),
+        Some(heading.upcast_ref()),
     );
+    content_bars.add_top_bar(&sync_banner);
+    content_bars.add_top_bar(&reg_banner);
+    content_page.bind_property("title", &header_name, "label").sync_create().build();
+    // The timeline runs under the bars; leave them room at its ends.
+    let leave_room = |bar: &str, widget: &gtk::Widget, side: &str, more: i32| {
+        content_bars
+            .bind_property(bar, widget, side)
+            .transform_to(move |_, height: i32| Some(height + more))
+            .sync_create()
+            .build();
+    };
+    leave_room("top-bar-height", msg_container.upcast_ref(), "margin-top", 8);
+    leave_room("bottom-bar-height", msg_container.upcast_ref(), "margin-bottom", 8);
+    leave_room("top-bar-height", unread_pill.upcast_ref(), "margin-top", 6);
+    leave_room("bottom-bar-height", latest_pill.upcast_ref(), "margin-bottom", 6);
 
     // --- split view ---
     let split = adw::NavigationSplitView::new();
+    // Room for a name, a time and an unread badge side by side.
+    split.set_min_sidebar_width(280.0);
+    split.set_max_sidebar_width(360.0);
+    split.set_sidebar_width_fraction(0.32);
     split.set_sidebar(Some(&sidebar));
     split.set_content(Some(&content_page));
 
@@ -929,21 +1171,55 @@ pub fn enter_messaging(
         notify: tx.clone(),
         split: split.clone(),
         content_page: content_page.clone(),
+        header_face: header_face.clone(),
+        sidebar_bars: sidebar_bars.clone(),
+        pins: Rc::default(),
+        export_running: Rc::default(),
+        recording: Rc::default(),
+        recording_bar: recording_bar.clone(),
+        compose: compose.clone(),
         rename_button: rename_button.clone(),
+        call_buttons: call_buttons.clone(),
+        calls: Rc::default(),
         chat_list: chat_list.clone(),
         chat_model: chat_model.clone(),
         chat_selection_model: chat_selection_model.clone(),
         chats: Rc::new(RefCell::new(Vec::new())),
+        shown: Rc::default(),
+        folder: Rc::default(),
+        folder_action: gtk::gio::SimpleAction::new_stateful(
+            "folder",
+            Some(glib::VariantTy::STRING),
+            &crate::filter::Folder::Messages.name().to_variant(),
+        ),
+        lists: Rc::default(),
+        search_field: search_field.clone(),
+        hidden_open: Rc::default(),
+        hidden_draft: Rc::default(),
+        passcode_dialog: Rc::default(),
+        away: Rc::default(),
+        filter_menu,
+        filter_button,
+        sidebar_page: sidebar.clone(),
         chat_objects: Rc::new(RefCell::new(Vec::new())),
         chat_paint_pending: Rc::new(Cell::new(false)),
         msg_container: msg_container.clone(),
         scroller: msg_scroller.clone(),
+        wall,
         client: client.clone(),
         connection: connection.clone(),
         handles: handles.clone(),
         contacts: Rc::new(RefCell::new(Vec::new())),
         open_summary: Rc::new(RefCell::new(None)),
         page_oldest: Rc::new(RefCell::new(None)),
+        page_newest: Rc::new(RefCell::new(None)),
+        latest_pill: latest_pill.clone(),
+        newer_loading: Rc::default(),
+        reading_on: Rc::default(),
+        force_rebuild: Rc::new(Cell::new(false)),
+        cloud_asked: Rc::new(RefCell::new(HashSet::new())),
+        library: Rc::new(RefCell::new(None)),
+        library_button: library_button.clone(),
         page_has_more: Rc::new(RefCell::new(false)),
         page_loading: Rc::new(RefCell::new(false)),
         unread: Rc::new(RefCell::new(None)),
@@ -967,6 +1243,7 @@ pub fn enter_messaging(
         notify_watermark: Rc::new(Cell::new(now_ms())),
         window: Rc::new(RefCell::new(None)),
         notified_chats: Rc::new(RefCell::new(HashSet::new())),
+        notified_notes: Rc::default(),
         pending_notifications: Rc::new(RefCell::new(pending::PendingNotifications::new(
             NOTIFICATION_DEBOUNCE,
             NOTIFICATION_MAX_AGE,
@@ -1017,8 +1294,12 @@ pub fn enter_messaging(
         chat_factory.connect_bind(move |_, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
             let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else { return };
-            let chat = obj.borrow::<ChatSummary>();
-            item.set_child(Some(&chat_row(&ui, &chat)));
+            let row = obj.borrow::<chat_list::SidebarRow>();
+            let is_chat = matches!(&*row, chat_list::SidebarRow::Chat(_));
+            item.set_activatable(is_chat);
+            item.set_selectable(is_chat);
+            item.set_focusable(is_chat);
+            item.set_child(Some(&ui.sidebar_row(&row)));
         });
         chat_factory.connect_unbind(|_, item| {
             if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
@@ -1036,13 +1317,13 @@ pub fn enter_messaging(
             // (and in the entry), or the highlight lingers across chats.
             deselect_all_labels();
             defocus_entry(&entry_for_chat_list);
-            let chat = ui.chats.borrow().get(position as usize).cloned();
+            let chat = chat_list::chat_at_row(&ui.shown.borrow(), position as usize).cloned();
             if let Some(chat) = chat {
                 if ui.chat_selection.borrow().is_selecting() {
                     // In selection mode, toggle this chat instead of opening it,
                     // and rebind its row so its selected look follows.
                     ui.chat_selection.borrow_mut().toggle_chat(chat.id);
-                    ui.chat_model.items_changed(position, 1, 1);
+                    ui.redraw_chat_rows(position, 1);
                 } else {
                     ui.open_chat(&chat);
                 }
@@ -1054,6 +1335,36 @@ pub fn enter_messaging(
     {
         let ui = ui.clone();
         rename_button.connect_clicked(move |_| ui.prompt_edit_chat());
+    }
+    ui.install_calls();
+    ui.install_dates(&date_button);
+    {
+        let ui = ui.clone();
+        chat_selection_model.connect_selected_notify(move |_| ui.mark_open_row());
+    }
+    ui.install_search(&search_field, &sidebar_stack, &search_results);
+    {
+        let ui = ui.clone();
+        library_button.connect_clicked(move |_| ui.show_chat_library());
+    }
+    {
+        let ui = ui.clone();
+        latest_pill.connect_clicked(move |_| ui.show_latest());
+    }
+    {
+        // Ctrl+F from anywhere in the window.
+        let keys = gtk::ShortcutController::new();
+        keys.set_scope(gtk::ShortcutScope::Global);
+        let (field, view) = (search_field.clone(), split.clone());
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>f"),
+            Some(gtk::CallbackAction::new(move |_, _| {
+                view.set_show_content(false);
+                field.grab_focus();
+                glib::Propagation::Stop
+            })),
+        ));
+        split.add_controller(keys);
     }
 
     // New Chat button in the sidebar header.
@@ -1083,12 +1394,68 @@ pub fn enter_messaging(
             move |_, _| ui.confirm_mark_all_read()
         });
         actions.add_action(&mark_all_read);
+        let export_all = gtk::gio::SimpleAction::new("export-all", None);
+        export_all.connect_activate({
+            let ui = ui.clone();
+            move |_, _| {
+                let ids = ui.chats.borrow().iter().filter(|c| ui.in_reach(c)).map(|c| c.id).collect();
+                ui.show_export(ids);
+            }
+        });
+        actions.add_action(&export_all);
+        let quit = gtk::gio::SimpleAction::new("quit", None);
+        quit.connect_activate(|_, _| {
+            if let Some(app) = gtk::gio::Application::default() {
+                app.quit();
+            }
+        });
+        actions.add_action(&quit);
+        let restart = gtk::gio::SimpleAction::new("restart", None);
+        restart.connect_activate(|_, _| {
+            if let Some(app) = gtk::gio::Application::default() {
+                crate::restart::request(&app);
+            }
+        });
+        actions.add_action(&restart);
         let preferences = gtk::gio::SimpleAction::new("preferences", None);
         preferences.connect_activate({
             let ui = ui.clone();
             move |_, _| ui.show_preferences()
         });
         actions.add_action(&preferences);
+        ui.folder_action.connect_activate({
+            let ui = ui.clone();
+            move |_, name| {
+                let Some(name) = name else { return };
+                let chosen = crate::filter::Folder::ALL.into_iter().find(|f| Some(f.name()) == name.str());
+                ui.go_to_folder(chosen.unwrap_or_default());
+            }
+        });
+        actions.add_action(&ui.folder_action);
+        let passcode = gtk::gio::SimpleAction::new("hidden-passcode", None);
+        passcode.connect_activate({
+            let ui = ui.clone();
+            move |_, _| ui.change_passcode(|| {})
+        });
+        actions.add_action(&passcode);
+        let facetime = gtk::gio::SimpleAction::new("facetime", None);
+        facetime.connect_activate({
+            let ui = ui.clone();
+            move |_, _| ui.show_calls()
+        });
+        actions.add_action(&facetime);
+        let av_test = gtk::gio::SimpleAction::new("av-test", None);
+        av_test.connect_activate({
+            let split = split.downgrade();
+            move |_, _| {
+                let win = split
+                    .upgrade()
+                    .and_then(|s| s.root())
+                    .and_then(|r| r.downcast::<gtk::Window>().ok());
+                av_test::open(None, win.as_ref(), false);
+            }
+        });
+        actions.add_action(&av_test);
         let about = gtk::gio::SimpleAction::new("about", None);
         about.connect_activate({
             let ui = ui.clone();
@@ -1131,6 +1498,48 @@ pub fn enter_messaging(
             }
         });
         actions.add_action(&jump);
+        let fetch = gtk::gio::SimpleAction::new("fetch", Some(glib::VariantTy::STRING));
+        fetch.connect_activate({
+            let ui = ui.clone();
+            move |_, target| {
+                if let Some(guid) = target.and_then(|t| t.str()) {
+                    ui.fetch_clicked(guid);
+                }
+            }
+        });
+        actions.add_action(&fetch);
+        let transcribe = gtk::gio::SimpleAction::new("transcribe", Some(glib::VariantTy::STRING));
+        transcribe.connect_activate({
+            let ui = ui.clone();
+            move |_, target| {
+                if let Some(guid) = target.and_then(|t| t.str()) {
+                    ui.transcribe_clicked(guid);
+                }
+            }
+        });
+        actions.add_action(&transcribe);
+        let link = gtk::gio::SimpleAction::new("link", Some(&<(String, String)>::static_variant_type()));
+        link.connect_activate({
+            let ui = ui.clone();
+            move |_, target| {
+                if let Some((guid, url)) = target.and_then(|t| t.get::<(String, String)>()) {
+                    ui.load_link(&guid, &url);
+                }
+            }
+        });
+        actions.add_action(&link);
+        let captions = gtk::gio::SimpleAction::new("captions", Some(glib::VariantTy::STRING));
+        captions.connect_activate({
+            let ui = ui.clone();
+            move |_, target| {
+                let Some(guid) = target.and_then(|t| t.str()) else { return };
+                let att = ui.current_attachments.borrow().values().flatten().find(|a| a.guid.as_deref() == Some(guid)).cloned();
+                if let Some(att) = att {
+                    ui.transcribe(&att, true);
+                }
+            }
+        });
+        actions.add_action(&captions);
         split.insert_action_group("msg", Some(&actions));
     }
 
@@ -1162,6 +1571,9 @@ pub fn enter_messaging(
             // reset during a rebuild collapses upper to the viewport and is ignored.
             if a.value() <= 64.0 && a.upper() > a.page_size() + 4.0 {
                 ui_v.maybe_load_older();
+            }
+            if a.value() + a.page_size() >= a.upper() - 400.0 {
+                ui_v.maybe_load_newer();
             }
         });
 
@@ -1209,12 +1621,34 @@ pub fn enter_messaging(
         });
     }
 
+    // The bars at the bottom float over the timeline. When they grow (a reply,
+    // a file to send) while the newest message shows, keep it above them.
+    {
+        let ui = ui.clone();
+        let before = Cell::new(0);
+        content_bars.connect_bottom_bar_height_notify(move |bars| {
+            let height = bars.bottom_bar_height();
+            // From nothing: a chat is being opened, which scrolls by itself.
+            if before.replace(height) == 0 || height == 0 || ui.settling.get() {
+                return;
+            }
+            let adj = ui.scroller.vadjustment();
+            if adj.value() >= adj.upper() - adj.page_size() - 8.0 {
+                ui.scroll_to(ScrollTo::Bottom);
+            }
+        });
+    }
+
     // Tapping the floating pill jumps straight to the first unread message.
     {
         let ui = ui.clone();
         unread_pill.connect_clicked(move |_| ui.jump_to_first_unread());
     }
 
+    {
+        let ui = ui.clone();
+        mic.connect_clicked(move |_| ui.start_recording());
+    }
     // Compose send (button + Enter).
     {
         let ui = ui.clone();
@@ -1292,23 +1726,32 @@ pub fn enter_messaging(
         });
     }
 
-    // Track window focus once the UI is mapped into a window. Messages arriving
+    // Track window focus once the UI is placed in a window (shown or not: the app
+    // can start hidden in the tray). Messages arriving
     // while unfocused stay unread; on return we re-show the chat with the unread
     // divider (and pill, if they're past the loaded window).
     {
         let ui_focus = ui.clone();
         let connected = Rc::new(Cell::new(false));
-        split.connect_map(move |w| {
-            if connected.replace(true) {
+        split.connect_root_notify(move |w| {
+            if connected.get() {
                 return;
             }
             if let Some(win) = w.root().and_then(|r| r.downcast::<gtk::Window>().ok()) {
+                connected.set(true);
                 *ui_focus.window.borrow_mut() = Some(win.clone());
                 ui_focus.focused.set(win.is_active());
+                let ui2 = ui_focus.clone();
+                win.connect_visible_notify(move |win| {
+                    if !win.is_visible() {
+                        ui2.lock_hidden();
+                    }
+                });
                 let ui2 = ui_focus.clone();
                 win.connect_is_active_notify(move |win| {
                     let active = win.is_active();
                     let was = ui2.focused.replace(active);
+                    ui2.hidden_away(!active);
                     if active && !was {
                         ui2.on_window_focus();
                     }
@@ -1328,6 +1771,7 @@ pub fn enter_messaging(
             }
         });
         app.add_action(&action);
+        app.connect_shutdown(|_| desktop_notify::withdraw_all());
     }
 
     // Host the split view inside the existing navigation stack, wrapped in an
@@ -1343,15 +1787,15 @@ pub fn enter_messaging(
     // Sizing. AdwNavigationSplitView reports its uncollapsed natural width as
     // `sidebar_nat + content_nat` (see measure_uncollapsed in libadwaita),
     // where sidebar_nat is derived from content via `sidebar_width_fraction`.
-    // With our default 0.25 fraction and 180sp min_sidebar_width, that's
-    // ~180 + the widest message row — easily 560–610px once a chat with image
+    // With our 0.32 fraction and 280sp min_sidebar_width, that's
+    // ~280 + the widest message row — easily 660–710px once a chat with image
     // attachments or max-width text bubbles is open. We size the BreakpointBin
     // and the breakpoint threshold so the bin's allocation is *always* at least
     // the active layout's natural width:
     //   - collapsed natural ≈ max(sidebar page, content page) ≈ max chat row,
     //     widest message row — bounded above by ~430px for typical chats.
-    //   - uncollapsed natural ≈ 180 + content ≈ 560–610px.
-    // Putting the breakpoint at 620sp keeps the split collapsed for any size
+    //   - uncollapsed natural ≈ 280 + content ≈ 660–710px.
+    // Putting the breakpoint at 720sp keeps the split collapsed for any size
     // where the uncollapsed natural would overflow the bin, and width_request
     // of 440 sets the window minimum above the collapsed natural so we never
     // clip the bottom of the phone-mode range either. AdwBreakpointBin forces
@@ -1368,7 +1812,7 @@ pub fn enter_messaging(
         .build();
     let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        620.0,
+        720.0,
         adw::LengthUnit::Sp,
     ));
     breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
@@ -1388,9 +1832,17 @@ pub fn enter_messaging(
     // immediately — no flash of bare addresses on second+ launch.
     let ui_for_cache = ui.clone();
     let store_for_cache = ui.store.clone();
+    let my_handles = ui.handles.clone();
     log::info!("startup: messaging view at {} ms", crate::since_start_ms());
     gtk_bridge::spawn(
         async move {
+            let config = glib::user_data_dir().join("bubbles").join(crate::sync::CONFIG_FILENAME);
+            crate::store::set_send_from(Some(crate::sync::read_config(&config).send_from).filter(|a| !a.is_empty()));
+            match store_for_cache.set_my_handles(&my_handles).await {
+                Ok(0) => {}
+                Ok(n) => log::info!("startup: merged {n} chats that were split by our own addresses"),
+                Err(e) => log::warn!("startup: could not tidy the chats: {e:#}"),
+            }
             let t = std::time::Instant::now();
             let cached = store_for_cache.all_contacts().await;
             (cached, t.elapsed().as_millis())
@@ -1406,42 +1858,47 @@ pub fn enter_messaging(
             }
             ui_for_cache.reload_chats(|_| {});
 
-            // Now refresh from EDS and the vCard folder in the background. On
-            // success, update the in-memory cache and re-render. If every
-            // source fails, the persisted cache (or empty) stays — graceful
-            // degradation.
-            let ui_for_contacts = ui_for_cache.clone();
-            let store_for_contacts = ui_for_contacts.store.clone();
-            gtk_bridge::spawn(
-                async move {
-                    use crate::contacts_vdir::VdirContactSource;
-                    let source = crate::contacts::CombinedContactSource(vec![
-                        Box::new(crate::contacts_eds::EdsContactSource),
-                        Box::new(VdirContactSource::new(VdirContactSource::default_root())),
-                    ]);
-                    let t = std::time::Instant::now();
-                    let result = crate::contacts::refresh_and_collect(&source, &store_for_contacts).await;
-                    (result, t.elapsed().as_millis())
-                },
-                move |(result, took)| {
-                    match result {
-                        Ok(contacts) => {
-                            log::info!(
-                                "startup: contact refresh ({} contacts) took {took} ms (at {} ms)",
-                                contacts.len(),
-                                crate::since_start_ms()
-                            );
-                            *ui_for_contacts.contacts.borrow_mut() = contacts;
-                            ui_for_contacts.schedule_refresh();
-                        }
-                        Err(e) => {
-                            log::warn!("contact refresh failed: {e:#}");
-                        }
-                    }
-                },
-            );
+            // Now read them again from their sources, in the background. If
+            // every source fails, the cached ones stay.
+            ui_for_cache.load_contacts();
         },
     );
+
+    // iCloud contacts: now, after waking, and every quarter of an hour. When
+    // little changed this is three small requests.
+    #[cfg(feature = "rustpush")]
+    {
+        let (tell, changed) = async_channel::unbounded::<()>();
+        let ui_for_changes = ui.clone();
+        gtk_bridge::forward(changed, move |()| ui_for_changes.load_contacts());
+        let woke = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wake = woke.clone();
+        monitor.on_resume(move || wake.notify_one());
+        let backend = backend.clone();
+        crate::runtime::runtime().spawn(async move {
+            crate::sync::wait_for_network(std::time::Duration::from_secs(60)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            loop {
+                let wait = match backend.sync_contacts().await {
+                    Ok(true) => {
+                        let _ = tell.send(()).await;
+                        15
+                    }
+                    Ok(false) => 15,
+                    Err(e) => {
+                        log::warn!("iCloud contacts sync failed: {e}");
+                        60
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(wait * 60)) => {}
+                    _ = woke.notified() => {
+                        crate::sync::wait_for_network(std::time::Duration::from_secs(60)).await;
+                    }
+                }
+            }
+        });
+    }
 
     // Receive loop -> persist -> pulse -> refresh.
     #[cfg(feature = "rustpush")]
@@ -1554,6 +2011,8 @@ pub fn enter_messaging(
     let ui_refresh = ui.clone();
     gtk_bridge::forward(rx, move |ev| match ev {
         RecvEvent::Applied => ui_refresh.schedule_refresh(),
+        #[cfg(feature = "rustpush")]
+        RecvEvent::FaceTime(event) => ui_refresh.on_call_event(event),
         RecvEvent::Dropped { count } => {
             log::error!(
                 "{count} pushed messages were dropped before they could be stored; \
@@ -2374,6 +2833,7 @@ impl Ui {
                             // NoChange: leave custom_avatar_path as-is.
                             ui2.content_page
                                 .set_title(&chat_title(open, &ui2.handles, &ui2.contacts.borrow()));
+                            ui2.show_header_face(open);
                         }
                     }
                     ui2.reload_chats(|_| {});
@@ -2524,6 +2984,7 @@ fn build_message_widgets(
             bubble: bubble_widget,
             timestamp: first_message_timestamp(&row).expect("message row has timestamp"),
             is_from_me: m.is_from_me,
+            who: group_key(m),
             date: m.date,
             chip: chip.clone(),
         };
@@ -2627,6 +3088,29 @@ fn first_message_timestamp(widget: &gtk::Widget) -> Option<gtk::Label> {
     None
 }
 
+/// Run `arm` whenever the text of the entry in `pill` changes.
+fn send_arming(pill: &gtk::Box, arm: Rc<impl Fn() + 'static>) {
+    if let Some(entry) = pill.first_child().and_downcast::<gtk::Entry>() {
+        entry.connect_changed(move |_| arm());
+    }
+}
+
+/// Mark the last bubble of every run by the same side, which gets the corner
+/// that points at who wrote it.
+fn update_tails(guids: &[String], entries: &std::collections::HashMap<String, ChipEntry>) {
+    let shown: Vec<&ChipEntry> = guids.iter().filter_map(|g| entries.get(g)).collect();
+    for (i, entry) in shown.iter().enumerate() {
+        let last = shown.get(i + 1).is_none_or(|next| {
+            next.who != entry.who || next.date - entry.date > GROUP_GAP_MS
+        });
+        if last {
+            entry.bubble.add_css_class("tail");
+        } else {
+            entry.bubble.remove_css_class("tail");
+        }
+    }
+}
+
 /// Reapply timestamp visibility after an append, using the complete loaded
 /// timeline so an incoming tail does not displace the latest outgoing bubble.
 fn update_timeline_timestamps(
@@ -2649,6 +3133,8 @@ fn update_timeline_timestamps(
         }
         previous = Some(m.date);
     }
+    let guids: Vec<String> = msgs.iter().filter(|m| m.associated_guid.is_none()).map(|m| m.guid.clone()).collect();
+    update_tails(&guids, entries);
 }
 
 /// Recompute timestamps over the rendered order after older pages are prepended.
@@ -2673,6 +3159,7 @@ fn update_rendered_timestamps(
             previous = Some(entry.date);
         }
     }
+    update_tails(guids, entries);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2780,6 +3267,7 @@ fn populate_messages(
             bubble: bubble_widget,
             timestamp: first_message_timestamp(&row).expect("message row has timestamp"),
             is_from_me: m.is_from_me,
+            who: group_key(m),
             date: m.date,
             chip: chip.clone(),
         };
@@ -2806,6 +3294,8 @@ fn populate_messages(
         previous_visible_date = Some(m.date);
         prev_date = Some(m.date);
     }
+    let guids: Vec<String> = msgs.iter().filter(|m| m.associated_guid.is_none()).map(|m| m.guid.clone()).collect();
+    update_tails(&guids, &chip_map);
     (marker, chip_map)
 }
 

@@ -15,23 +15,122 @@ pub struct ChatRef {
 }
 
 impl ChatRef {
-    /// Normalized participant list: lowercased, de-duped, sorted.
-    fn normalized(&self) -> Vec<String> {
+    /// Whether its messages are texts (SMS, MMS or RCS) and not iMessages.
+    pub fn is_sms(&self) -> bool {
+        is_sms(self.service.as_deref())
+    }
+}
+
+/// Whether a message or chat with this service uses texts.
+pub fn is_sms(service: Option<&str>) -> bool {
+    matches!(service, Some("SMS" | "RCS"))
+}
+
+/// Our own registered addresses, lowercased. One person can be reached at
+/// several, and which one a message used says nothing about which
+/// conversation it belongs to, so they all count as one member.
+static MY_HANDLES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+pub fn set_my_handles(handles: &[String]) {
+    let mut mine: Vec<String> = handles.iter().map(|h| h.to_lowercase()).collect();
+    mine.sort();
+    *MY_HANDLES.write().unwrap_or_else(|p| p.into_inner()) = mine;
+}
+
+pub(super) fn my_handles() -> Vec<String> {
+    MY_HANDLES.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// The address chosen in Preferences to send from; `None` for automatic.
+static SEND_FROM: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn set_send_from(address: Option<String>) {
+    *SEND_FROM.write().unwrap_or_else(|p| p.into_inner()) = address;
+}
+
+pub fn send_from() -> Option<String> {
+    SEND_FROM.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// The address a new conversation starts from: the one chosen, or like the
+/// iPhone, the phone number when there is one.
+pub fn sender_for_new_chat(mine: &[String], chosen: Option<&str>) -> Option<String> {
+    let known = |a: &&String| chosen.is_some_and(|c| c.eq_ignore_ascii_case(a));
+    mine.iter().find(known).or_else(|| mine.iter().find(|a| a.starts_with("tel:"))).or(mine.first()).cloned()
+}
+
+/// Put the address to send from in a conversation's member list, in place of
+/// any other of ours: two of them would make a group of a 1:1. `choices` are
+/// tried in order (the chat's own, then the one from Preferences); one that
+/// isn't registered any more is passed over. Without a choice the address the
+/// chat last used stays. Groups keep theirs, since the other members' phones
+/// would start a new group for a changed one.
+pub(super) fn use_sender(participants: &mut Vec<String>, is_group: bool, mine: &[String], choices: [Option<&str>; 2]) {
+    if is_group || mine.is_empty() || participants.iter().any(|p| is_placeholder(p)) {
+        return;
+    }
+    let is_mine = |p: &String| mine.iter().any(|m| m.eq_ignore_ascii_case(p));
+    let chosen = choices.into_iter().flatten().find_map(|c| mine.iter().find(|m| m.eq_ignore_ascii_case(c)));
+    let sender = match chosen {
+        Some(address) => address.clone(),
+        None if participants.iter().filter(|p| is_mine(p)).count() == 1 => return,
+        None => match participants.iter().find(|p| is_mine(p)).cloned().or_else(|| sender_for_new_chat(mine, None)) {
+            Some(address) => address,
+            None => return,
+        },
+    };
+    participants.retain(|p| !is_mine(p));
+    participants.push(sender);
+}
+
+/// Stands for a group whose member list isn't known, followed by its id.
+pub const UNKNOWN_GROUP: &str = "unknown-group:";
+
+/// Whether a participant is a placeholder and not somebody's address.
+pub fn is_placeholder(participant: &str) -> bool {
+    participant.starts_with("unknown-")
+}
+
+impl ChatRef {
+    /// Lowercased, de-duped, sorted members, with ourselves (`mine`, sorted)
+    /// in there exactly once however many of our addresses are listed.
+    fn members(&self, mine: &[String]) -> Vec<String> {
         let mut p: Vec<String> = self.participants.iter().map(|s| s.to_lowercase()).collect();
+        if let Some(me) = mine.first() {
+            let before = p.len();
+            p.retain(|a| !mine.contains(a));
+            if p.len() < before || !p.iter().any(|a| is_placeholder(a)) {
+                p.push(me.clone());
+            }
+        }
         p.sort();
         p.dedup();
         p
     }
 
-    /// Stable identity key — what distinguishes one conversation from another.
-    /// Includes self, so threads with different membership stay separate.
+    /// Stable identity key: what distinguishes one conversation from another.
+    /// Includes self, so threads with different membership stay separate. A
+    /// group of unknown membership is known by its id alone.
     pub fn key(&self) -> String {
-        self.normalized().join(";")
+        self.key_for(&my_handles())
     }
 
-    /// `participants` includes self, so >2 distinct members is a group.
+    pub(super) fn key_for(&self, mine: &[String]) -> String {
+        let members = self.members(mine);
+        match members.iter().find(|m| m.starts_with(UNKNOWN_GROUP)) {
+            Some(group) => group.clone(),
+            None => members.join(";"),
+        }
+    }
+
+    /// Members include self, so >2 distinct ones is a group.
     pub fn is_group(&self) -> bool {
-        self.normalized().len() > 2
+        self.is_group_for(&my_handles())
+    }
+
+    pub(super) fn is_group_for(&self, mine: &[String]) -> bool {
+        let members = self.members(mine);
+        members.len() > 2 || members.iter().any(|m| m.starts_with(UNKNOWN_GROUP))
     }
 }
 
@@ -138,8 +237,40 @@ pub struct Tapback {
     /// Target message guid.
     pub associated_guid: String,
     pub associated_part: Option<String>,
-    /// Apple tapback code: 2000-2005 add, 3000-3005 remove.
+    /// Apple tapback code: 2000-2005 add a classic reaction, 2006 any emoji,
+    /// 2007 a sticker, 1000 a sticker stuck on the bubble; 3000-3007 remove.
     pub associated_type: i64,
+    /// The emoji (2006), or the sticker's file on disk, or `icloud:<guid>`
+    /// for a sticker not downloaded yet.
+    pub detail: Option<String>,
+}
+
+/// The largest reaction index: 0..=5 classic, 6 any emoji, 7 sticker.
+pub const EMOJI_REACTION: u8 = 6;
+pub const STICKER_REACTION: u8 = 7;
+/// Prefix of a sticker's `detail` while its file is only in iCloud.
+pub const CLOUD_STICKER: &str = "icloud:";
+
+/// What a tapback code means: its reaction index, and whether it adds one.
+pub fn reaction_code(code: i64) -> Option<(u8, bool)> {
+    match code {
+        1000 => Some((STICKER_REACTION, true)),
+        2000..=2007 => Some(((code - 2000) as u8, true)),
+        3000..=3007 => Some(((code - 3000) as u8, false)),
+        _ => None,
+    }
+}
+
+/// Apple writes a reaction's target as `p:<part>/<guid>`, `bp:<guid>` for a
+/// link's bubble, or the bare guid. Returns the guid and the part.
+pub fn split_reaction_target(target: &str) -> (String, Option<String>) {
+    if let Some(guid) = target.strip_prefix("bp:") {
+        return (guid.to_string(), Some("0".into()));
+    }
+    match target.strip_prefix("p:").and_then(|t| t.split_once('/')) {
+        Some((part, guid)) => (guid.to_string(), Some(part.to_string())),
+        None => (target.to_string(), None),
+    }
 }
 
 /// One inbound event — the single thing the store ingests.
@@ -188,7 +319,7 @@ pub enum Ingest {
 
 // --- read side ---
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ChatSummary {
     pub id: i64,
     pub key: String,
@@ -206,6 +337,29 @@ pub struct ChatSummary {
     /// back to the derived avatar (participant photos, group initials, etc.).
     #[allow(dead_code)]
     pub custom_avatar_path: Option<String>,
+    /// The address of ours chosen for this chat alone.
+    pub send_from: Option<String>,
+    /// Place among the pinned chats; `None` when not pinned.
+    pub pinned: Option<i64>,
+    /// The list the user moved it to: "inbox" or "spam". `None`: not chosen.
+    pub folder: Option<String>,
+    /// No notifications.
+    pub muted: bool,
+    /// Only in the list behind the passcode.
+    pub hidden: bool,
+    /// Whether the user ever wrote in it.
+    pub replied: bool,
+    /// The newest message, for the line under the title.
+    pub last_message: Option<LastMessage>,
+}
+
+/// What the chat list shows of a chat's newest message.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LastMessage {
+    pub text: Option<String>,
+    pub is_from_me: bool,
+    pub sender: Option<String>,
+    pub has_attachments: bool,
 }
 
 /// A freshly-arrived inbound message, used to drive desktop notifications.
@@ -216,6 +370,8 @@ pub struct NewMessage {
     pub text: Option<String>,
     pub has_attachment: bool,
     pub date: i64,
+    /// Sent by the user to themselves.
+    pub own: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +402,17 @@ pub struct StoredMessage {
     pub attachments: Vec<StoredAttachment>,
 }
 
+/// How much there is to export.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExportSize {
+    pub messages: i64,
+    pub files: i64,
+    pub bytes: i64,
+    /// Of the files, the ones to fetch from iCloud.
+    pub in_cloud: i64,
+    pub cloud_bytes: i64,
+}
+
 /// What a reply shows of the message it answers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReplyPreview {
@@ -256,7 +423,7 @@ pub struct ReplyPreview {
 }
 
 /// An attachment as read back for display.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct StoredAttachment {
     pub mime: Option<String>,
     pub name: Option<String>,
@@ -269,9 +436,74 @@ pub struct StoredAttachment {
     pub is_live_photo: bool,
     #[allow(dead_code)]
     pub pairing_id: Option<String>,
+    pub guid: Option<String>,
+    /// Set when the file can be downloaded from iCloud.
+    pub cloud_record: Option<String>,
+    pub total_bytes: Option<i64>,
+    /// What is said in it, once somebody asked. Empty when nobody speaks.
+    pub transcript: Option<Vec<Segment>>,
+}
+
+/// Some words said in a recording, and when.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Segment {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub text: String,
+}
+
+impl Segment {
+    pub fn from_srt(srt: &str) -> Vec<Self> {
+        let ms = |t: &str| -> Option<i64> {
+            let (clock, ms) = t.trim().split_once([',', '.'])?;
+            let seconds = clock.split(':').try_fold(0, |all, part| Some(all * 60 + part.parse::<i64>().ok()?))?;
+            Some(seconds * 1000 + ms.parse::<i64>().ok()?)
+        };
+        let mut all: Vec<Self> = Vec::new();
+        let mut open = false;
+        for line in srt.lines() {
+            if let Some((from, to)) = line.split_once(" --> ") {
+                if let (Some(from_ms), Some(to_ms)) = (ms(from), ms(to)) {
+                    all.push(Self { from_ms, to_ms, text: String::new() });
+                    open = true;
+                }
+            } else if line.trim().is_empty() {
+                open = false;
+            } else if let Some(s) = all.last_mut().filter(|_| open) {
+                if !s.text.is_empty() {
+                    s.text.push(' ');
+                }
+                s.text.push_str(line.trim());
+            }
+        }
+        all.retain(|s| !s.text.is_empty());
+        all
+    }
+
+    pub fn to_srt(all: &[Self]) -> String {
+        let clock = |ms: i64| format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+        all.iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}\n{} --> {}\n{}\n\n", i + 1, clock(s.from_ms), clock(s.to_ms), s.text))
+            .collect()
+    }
+
+    /// Everything said, as one text.
+    pub fn whole(all: &[Self]) -> String {
+        all.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
 }
 
 impl StoredAttachment {
+    /// A sound file: a voice message or music.
+    pub fn is_audio(&self) -> bool {
+        // Voice messages come without a type, so the name has to tell.
+        self.mime.as_deref().is_some_and(|m| m.starts_with("audio/"))
+            || self.name.as_deref().and_then(|n| n.rsplit_once('.')).is_some_and(|(_, e)| {
+                ["caf", "amr", "m4a", "mp3", "aac", "wav", "ogg", "opus", "flac"].contains(&e.to_lowercase().as_str())
+            })
+    }
+
     #[allow(clippy::unnecessary_map_or)]
     pub fn is_image(&self) -> bool {
         self.mime
@@ -431,115 +663,113 @@ pub struct LiveTapback {
     pub target_part: Option<String>,
     pub sender: Option<String>,
     pub is_from_me: bool,
-    /// Reaction index 0..=5 (heart, thumb up, thumb down, haha, exclamation, question).
+    /// 0..=5 (heart, thumb up, thumb down, haha, exclamation, question),
+    /// [`EMOJI_REACTION`] or [`STICKER_REACTION`].
     pub reaction_index: u8,
+    pub detail: Option<String>,
 }
 
-/// Given a slice of raw `Tapback` rows, return the **live set** after applying
-/// add/remove cancellation semantics.
-///
-/// The cancellation key is `(target_guid, target_part, sender, reaction_index)`:
-/// for each key the last event in the slice wins.
-///
-/// * "add" events = `associated_type` 2000..=2005 (lower digit = reaction index).
-/// * "remove" events = `associated_type` 3000..=3005 (same lower-digit index).
-/// * An add followed by a later remove cancels out — no live entry.
-/// * A remove with no prior add produces no live entry.
-/// * Different senders, targets, or reaction indices each get their own entry.
-/// * `is_from_me` on the live entry is the value from the winning event.
-///
-/// The output order is unspecified (the caller can sort / fingerprint as needed).
-#[allow(dead_code)]
+/// Given a chat's `Tapback` rows in date order, return the reactions still
+/// standing. As on the iPhone, a person has one reaction per message (part):
+/// a new one replaces the last, and a removal only takes back the same one.
+/// Stickers pile up instead. The order of the result is unspecified.
 pub fn live_tapbacks(tapbacks: &[Tapback]) -> Vec<LiveTapback> {
     use std::collections::HashMap;
 
-    /// Cancellation key: (target_guid, target_part, sender, reaction_index).
-    type Key<'a> = (&'a str, Option<&'a str>, Option<&'a str>, u8);
-
-    // Map from cancellation-key components to the most recent tapback
-    // and whether it was an "add" (true) or "remove" (false).
-    let mut latest: HashMap<Key<'_>, (&Tapback, bool)> = HashMap::new();
+    /// Target guid, part, and sender (`None` = me, from any of my addresses).
+    type Key<'a> = (&'a str, &'a str, Option<Option<&'a str>>);
+    let mut reactions: HashMap<Key<'_>, &Tapback> = HashMap::new();
+    let mut stickers: Vec<(Key<'_>, &Tapback)> = Vec::new();
 
     for t in tapbacks {
-        let is_add = (2000..=2005).contains(&t.associated_type);
-        let is_remove = (3000..=3005).contains(&t.associated_type);
-        if !is_add && !is_remove {
-            continue;
-        }
-        let idx = (t.associated_type % 10) as u8;
+        let Some((idx, add)) = reaction_code(t.associated_type) else { continue };
         let key = (
             t.associated_guid.as_str(),
-            t.associated_part.as_deref(),
-            t.sender.as_deref(),
-            idx,
+            t.associated_part.as_deref().unwrap_or("0"),
+            (!t.is_from_me).then_some(t.sender.as_deref()),
         );
-        // Last occurrence in the slice wins (position-based ordering).
-        latest.insert(key, (t, is_add));
+        match (idx, add) {
+            (STICKER_REACTION, true) => stickers.push((key, t)),
+            // Which sticker was peeled off isn't said; it's the last one.
+            (STICKER_REACTION, false) => {
+                if let Some(at) = stickers.iter().rposition(|(k, _)| *k == key) {
+                    stickers.remove(at);
+                }
+            }
+            (_, true) => {
+                reactions.insert(key, t);
+            }
+            (_, false) => {
+                let same = reactions.get(&key).is_some_and(|now| {
+                    now.associated_type % 10 == t.associated_type % 10
+                        && (idx != EMOJI_REACTION || t.detail.is_none() || now.detail == t.detail)
+                });
+                if same {
+                    reactions.remove(&key);
+                }
+            }
+        }
     }
 
-    latest
+    reactions
         .into_values()
-        .filter_map(|(t, is_add)| {
-            if is_add {
-                Some(LiveTapback {
-                    target_guid: t.associated_guid.clone(),
-                    target_part: t.associated_part.clone(),
-                    sender: t.sender.clone(),
-                    is_from_me: t.is_from_me,
-                    reaction_index: (t.associated_type % 10) as u8,
-                })
-            } else {
-                None
-            }
+        .chain(stickers.into_iter().map(|(_, t)| t))
+        .map(|t| LiveTapback {
+            target_guid: t.associated_guid.clone(),
+            target_part: t.associated_part.clone(),
+            sender: t.sender.clone(),
+            is_from_me: t.is_from_me,
+            reaction_index: reaction_code(t.associated_type).map_or(0, |(idx, _)| idx),
+            detail: t.detail.clone(),
         })
         .collect()
+}
+
+/// My standing reaction (not a sticker) on `target`, as its index and emoji.
+pub fn my_reaction(tapbacks: &[Tapback], target: &str) -> Option<(u8, Option<String>)> {
+    live_tapbacks(tapbacks)
+        .into_iter()
+        .find(|t| t.is_from_me && t.target_guid == target && t.reaction_index != STICKER_REACTION)
+        .map(|t| (t.reaction_index, t.detail))
 }
 
 /// Summary of live reactions on one target message, grouped by reaction type.
 /// Returned by [`group_tapbacks_by_target`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveReactionSummary {
-    pub reaction_index: u8,  // 0..=5
+    pub reaction_index: u8, // 0..=7
+    /// Which emoji, or which sticker; see [`Tapback::detail`].
+    pub detail: Option<String>,
     pub count: usize,
     pub my_reacted: bool,
 }
 
-/// Group live tapbacks by target GUID, then by reaction index.
-///
-/// For each (target, reaction_index) group, `count` is the number of distinct
-/// senders, and `my_reacted` is true if any sender has `is_from_me: true`.
+/// Group live tapbacks by target GUID, then by reaction (and by emoji or
+/// sticker). `count` is the number of distinct senders, and `my_reacted` is
+/// true if any of them is me.
 pub fn group_tapbacks_by_target(
     live: Vec<LiveTapback>,
 ) -> std::collections::BTreeMap<String, Vec<LiveReactionSummary>> {
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashSet};
 
     /// Accumulator: set of distinct senders + whether any is_from_me.
     type Group = (HashSet<Option<String>>, bool);
-
-    // Aggregate: (target_guid, reaction_index) -> Group
-    let mut groups: HashMap<(String, u8), Group> = HashMap::new();
-
+    let mut groups: BTreeMap<(String, u8, Option<String>), Group> = BTreeMap::new();
     for tb in live {
-        let entry = groups.entry((tb.target_guid, tb.reaction_index)).or_default();
+        let entry = groups.entry((tb.target_guid, tb.reaction_index, tb.detail)).or_default();
         entry.0.insert(tb.sender);
-        if tb.is_from_me {
-            entry.1 = true;
-        }
+        entry.1 |= tb.is_from_me;
     }
 
     let mut result: BTreeMap<String, Vec<LiveReactionSummary>> = BTreeMap::new();
-    // Sort for deterministic output order.
-    let mut pairs: Vec<_> = groups.into_iter().collect();
-    pairs.sort_by(|(k1, _), (k2, _)| k1.cmp(k2));
-
-    for ((target, idx), (senders, my_reacted)) in pairs {
+    for ((target, reaction_index, detail), (senders, my_reacted)) in groups {
         result.entry(target).or_default().push(LiveReactionSummary {
-            reaction_index: idx,
+            reaction_index,
+            detail,
             count: senders.len(),
             my_reacted,
         });
     }
-
     result
 }
 
@@ -610,6 +840,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(att.is_video());
     }
@@ -625,6 +856,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(att.is_video());
     }
@@ -640,6 +872,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(att.is_video());
     }
@@ -655,6 +888,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(att.is_video());
     }
@@ -674,6 +908,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(!att.is_video());
     }
@@ -689,6 +924,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(!att.is_video());
     }
@@ -705,6 +941,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(!att.is_video());
     }
@@ -724,6 +961,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(!att.is_video());
     }
@@ -739,6 +977,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(!att.is_video());
     }
@@ -754,6 +993,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(!att.is_video());
     }
@@ -773,6 +1013,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(!att.is_video());
     }
@@ -792,6 +1033,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(att.is_image());
     }
@@ -807,6 +1049,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert!(!att.is_image());
     }
@@ -826,6 +1069,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Image);
     }
@@ -841,6 +1085,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Video);
     }
@@ -856,6 +1101,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Video);
     }
@@ -871,6 +1117,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Video);
     }
@@ -886,6 +1133,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Other);
     }
@@ -901,6 +1149,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Other);
     }
@@ -916,6 +1165,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Other);
     }
@@ -932,6 +1182,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Image);
     }
@@ -947,6 +1198,7 @@ mod tests {
             is_sticker: false,
             is_live_photo: false,
             pairing_id: None,
+            ..Default::default()
         };
         assert_eq!(att.kind(), AttachmentKind::Image);
     }

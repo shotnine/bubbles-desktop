@@ -157,11 +157,34 @@ impl Backend for StubBackend {
         &self,
         _connection: &Connection,
         _client: &ImClient,
-        _handles: Vec<String>,
-        _store: crate::store::Store,
-        _notify: async_channel::Sender<crate::protocol::RecvEvent>,
+        handles: Vec<String>,
+        store: crate::store::Store,
+        notify: async_channel::Sender<crate::protocol::RecvEvent>,
     ) -> std::sync::Arc<tokio::sync::Notify> {
-        // No live connection in the stub; nothing to receive.
+        // No live connection in the stub. BUBBLES_DEMO_INCOMING=1 lets a message
+        // from somebody else and one from ourselves arrive, to check what the
+        // desktop is told.
+        if std::env::var_os("BUBBLES_DEMO_INCOMING").is_some() {
+            crate::runtime::runtime().spawn(async move {
+                for (from, people) in [("mailto:Bob".to_string(), vec!["mailto:Bob".into(), handles[0].clone()]), (handles[0].clone(), handles.clone()), ("tel:+15555550177".to_string(), vec!["tel:+15555550177".into(), handles[0].clone()]), ("tel:22395".to_string(), vec!["tel:22395".into(), handles[0].clone()])] {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    let message = crate::store::IncomingMessage {
+                        guid: glib::uuid_string_random().to_uppercase(),
+                        chat: crate::store::ChatRef { participants: people, ..Default::default() },
+                        is_from_me: handles.contains(&from),
+                        sender: Some(from.clone()),
+                        text: Some(match from.as_str() { "tel:+15555550177" => "USPS: Your package cannot be delivered. Update: usps-help.vip", "tel:22395" => "Your code is: 551 204", _ => "Did this arrive?" }.into()),
+                        service: Some("iMessage".into()),
+                        date: glib::real_time() / 1000,
+                        ..Default::default()
+                    };
+                    if let Err(e) = store.apply(crate::store::Ingest::Message(message)).await {
+                        log::warn!("demo: {e:#}");
+                    }
+                    let _ = notify.send(crate::protocol::RecvEvent::Applied).await;
+                }
+            });
+        }
         std::sync::Arc::new(tokio::sync::Notify::new())
     }
 

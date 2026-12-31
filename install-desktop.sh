@@ -10,7 +10,7 @@ if [ ! -x "$bin" ]; then
     echo "No bubbles binary at $bin. Run 'cargo build --release' first." >&2
     exit 1
 fi
-app=io.github.chrispouliot.Bubbles
+app=io.github.shotnine.Bubbles
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 
 for dir in "$here"/assets/icons/hicolor/*/apps; do

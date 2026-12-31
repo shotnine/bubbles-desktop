@@ -213,7 +213,7 @@ impl PCSPrivateKey {
         } else {
             drop(state);
             let master_key = PCSPrivateKey::new_master_key()?;
-            info!("Creating new master key {}", encode_hex(&master_key.key().compress()));
+            info!("Creating new master key");
             master_key.save_key(&Uuid::new_v4().to_string().to_uppercase(), &keychain, &MASTER_SERVICE).await?;
             info!("Created new master key");
             Ok(master_key)
@@ -230,7 +230,7 @@ impl PCSPrivateKey {
             let master_key = Self::get_master_key(keychain).await?;
 
             let service_key = PCSPrivateKey::new_service_key(&master_key, service.r#type, service.v2, config)?;
-            info!("Creating new service key {} for {}", encode_hex(&master_key.key().compress()), service.name);
+            info!("Creating new service key for {}", service.name);
             service_key.save_key(&Uuid::new_v4().to_string().to_uppercase(), &keychain, service).await?;
             info!("Created new service key");
             Ok(service_key)
@@ -709,7 +709,6 @@ impl PCSShareProtection {
         let decoded = self.get_private_key(keychain, service)?;
         
         let key = decoded.key();
-        info!("Decoding with {}", base64_encode(&key.compress()));
         
         let signing = decoded.signing_key();
         self.decode(&[&key], if custom_signing { Some(&signing) } else { None })
@@ -931,7 +930,6 @@ impl PCSShareProtection {
             other.map(|other| (key.borrow(), other))
         }).expect("Could not find decode key!!");
         let rm_master_key = PCSKey::new(key, &share_key.ciphertext)?;
-        info!("MAster key {}", encode_hex(&rm_master_key.0));
 
         let share_flags = share_key.flags.unwrap_or_default();
         let readonly = (share_flags & 1) != 0;

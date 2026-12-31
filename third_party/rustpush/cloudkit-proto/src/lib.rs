@@ -232,10 +232,25 @@ impl CloudKitEncryptedValue for String {
     }
 }
 
+/// A date CloudKit counts in seconds from 2001. Servers do hold dates before
+/// 1970 and nonsense ones; those become the Unix epoch instead of a panic.
+pub fn apple_date(secs: f64) -> SystemTime {
+    Duration::try_from_secs_f64(secs + 978307200f64)
+        .ok()
+        .and_then(|d| SystemTime::UNIX_EPOCH.checked_add(d))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Decode one record, or `None` if its contents are so unexpected that the
+/// decoder panics: a single odd record must not stop a whole sync.
+pub fn decode_or_skip<T>(decode: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok()
+}
+
 impl CloudKitEncryptedValue for SystemTime {
     fn to_value_encrypted(&self, encryptor: &impl CloudKitEncryptor, field_name: &str) -> Option<record::field::Value> {
         // start at apple epoch
-        let duration = self.duration_since(SystemTime::UNIX_EPOCH).expect("Before Unix Epoch?").as_secs_f64() - 978307200f64;
+        let duration = self.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64() - 978307200f64;
 
         Some(record::field::Value {
             r#type: Some(FieldType::DateType as i32),
@@ -251,7 +266,7 @@ impl CloudKitEncryptedValue for SystemTime {
     fn from_value_encrypted(value: &record::field::Value, encryptor: &impl CloudKitEncryptor, field_name: &str) -> Option<Self> {
         let d = record::field::EncryptedValue::decode(&encryptor.decrypt_data(value.bytes_value.as_ref().unwrap(), field_name)[..]).unwrap().date_value.unwrap();
         let secs = d.time.expect("Date misses time??");
-        Some(SystemTime::UNIX_EPOCH + Duration::from_secs_f64(secs + 978307200f64))
+        Some(apple_date(secs))
     }
 }
 
@@ -428,7 +443,7 @@ impl<T: CloudKitBytes> CloudKitValue for T {
 impl CloudKitValue for SystemTime {
     fn to_value(&self) -> Option<record::field::Value> {
         let apple_epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(978307200);
-        let duration = self.duration_since(apple_epoch).expect("Before Apple Epoch?").as_secs_f64();
+        let duration = self.duration_since(apple_epoch).unwrap_or_default().as_secs_f64();
 
         Some(record::field::Value {
             r#type: Some(FieldType::DateType as i32),
@@ -440,8 +455,7 @@ impl CloudKitValue for SystemTime {
     fn from_value(value: &record::field::Value) -> Option<Self> {
         value.date_value.clone().map(|d| {
             let secs = d.time.expect("Date misses time??");
-            let apple_epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(978307200);
-            apple_epoch + Duration::from_secs_f64(secs)
+            apple_date(secs)
         })
     }
 }
@@ -569,5 +583,22 @@ impl CloudKitValue for Package {
 
     fn from_value(value: &record::field::Value) -> Option<Self> {
         value.package_value.clone()
+    }
+}
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    #[test]
+    fn odd_dates_do_not_panic() {
+        let at = |s| apple_date(s).duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(at(0.0), 978307200);
+        // Between 1970 and 2001: what stopped the first real sync.
+        assert_eq!(at(-978307200.0), 0);
+        assert_eq!(at(-1.0), 978307199);
+        for bad in [-63114076800.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert_eq!(at(bad), 0);
+        }
+        assert!(decode_or_skip(|| -> u8 { None.unwrap() }).is_none());
     }
 }

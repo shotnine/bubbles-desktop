@@ -26,6 +26,8 @@ pub(super) struct ChipEntry {
     pub(super) timestamp: gtk::Label,
     /// Whether this message was sent by the local user.
     pub(super) is_from_me: bool,
+    /// Who wrote it (see `group_key`).
+    pub(super) who: String,
     /// Message timestamp in timeline order, used when a prepend changes the
     /// latest message for either sender direction.
     pub(super) date: i64,
@@ -45,7 +47,7 @@ pub(super) struct ChipEntry {
 pub(super) fn reaction_chips_row(chips: &[LiveReactionSummary]) -> gtk::Widget {
     let row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(4)
+        .spacing(2)
         .margin_top(0)
         .margin_bottom(0)
         .build();
@@ -61,15 +63,25 @@ pub(super) fn populate_chips_row(row: &gtk::Box, chips: &[LiveReactionSummary]) 
         row.remove(&child);
     }
     for chip in chips {
-        let emoji = chips::code_to_emoji(2000 + chip.reaction_index as i64).unwrap_or("?");
+        if chip.reaction_index == crate::store::STICKER_REACTION {
+            let file = chip.detail.as_ref().filter(|d| std::path::Path::new(d).is_file());
+            if let Some(path) = file {
+                row.append(&sticker_image(path));
+                continue;
+            }
+        }
+        let emoji = match chip.reaction_index {
+            crate::store::EMOJI_REACTION => chip.detail.as_deref().unwrap_or("?"),
+            crate::store::STICKER_REACTION => "Sticker",
+            classic => chips::code_to_emoji(2000 + classic as i64).unwrap_or("?"),
+        };
         let text = if chip.count > 1 {
             format!("{} {}", emoji, chip.count)
         } else {
             emoji.to_string()
         };
-        let label = gtk::Label::builder()
-            .label(&text)
-            .build();
+        // Not stretched to the height of a sticker beside it.
+        let label = gtk::Label::builder().label(&text).valign(gtk::Align::End).build();
         if chip.my_reacted {
             label.add_css_class("reaction-chip-self");
         } else {
@@ -77,6 +89,29 @@ pub(super) fn populate_chips_row(row: &gtk::Box, chips: &[LiveReactionSummary]) 
         }
         row.append(&label);
     }
+}
+
+/// How big a sticker is shown on a message.
+const STICKER_SIZE: i32 = 56;
+
+/// A sticker's picture, decoded in the background (iPhone ones are HEIC).
+fn sticker_image(path: &str) -> gtk::Widget {
+    let image = gtk::Image::new();
+    image.set_pixel_size(STICKER_SIZE);
+    let weak = image.downgrade();
+    crate::image::schedule_image_loads(vec![path.into()], Some(168), move |loaded| {
+        match (loaded, weak.upgrade()) {
+            (Ok(picture), Some(image)) => {
+                image.set_paintable(Some(&super::media::texture_from_rgba(picture)))
+            }
+            (Err(e), Some(image)) => {
+                log::warn!("sticker can't be shown: {e}");
+                image.set_icon_name(Some("image-missing-symbolic"));
+            }
+            _ => {}
+        }
+    });
+    image.upcast()
 }
 
 // ---------------------------------------------------------------
@@ -463,23 +498,28 @@ pub(super) fn chat_row(ui: &Ui, c: &ChatSummary) -> gtk::Box {
 
     let box_ = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(12)
-        .margin_start(8)
-        .margin_end(16)
-        .margin_top(8)
-        .margin_bottom(8)
+        .spacing(8)
+        .margin_end(8)
         .build();
 
-    let avatar = avatar::AvatarWidget::new(36, &title);
+    // The unread dot has a gutter of its own, so the faces line up.
+    let gutter = gtk::CenterBox::builder().width_request(14).build();
+    if c.unread > 0 {
+        gutter.set_center_widget(Some(&super::pins::unread_dot()));
+    }
+    box_.append(&gutter);
+
+    let avatar = avatar::AvatarWidget::new(46, &title);
+    avatar.widget().set_valign(gtk::Align::Center);
     avatar.widget().set_hexpand(false);
 
     // Precedence: custom avatar photo (file on disk) → contact photo (EDS) → initials.
     if let Some(path) = chat_avatar_custom_path(c) {
-        if let Some(pixbuf) = avatar_pixbuf_from_path(path, 36) {
+        if let Some(pixbuf) = avatar_pixbuf_from_path(path, 46) {
             avatar.set_custom_pixbuf(Some(&pixbuf));
         }
     } else if let Some(bytes) = crate::contacts::chat_avatar_bytes(c, &ui.handles, &ui.contacts.borrow()) {
-        if let Some(pixbuf) = avatar_pixbuf_from_bytes(bytes, 36) {
+        if let Some(pixbuf) = avatar_pixbuf_from_bytes(bytes, 46) {
             avatar.set_custom_pixbuf(Some(&pixbuf));
         }
     }
@@ -494,28 +534,97 @@ pub(super) fn chat_row(ui: &Ui, c: &ChatSummary) -> gtk::Box {
         .build();
     title_label.set_hexpand(true);
     title_label.set_xalign(0.0);
+    title_label.add_css_class("chat-row-name");
     apply_text_scale(&title_label, 13.0);
-    box_.append(&title_label);
-
-    if c.unread > 0 {
-        let badge = gtk::Label::new(Some(&c.unread.to_string()));
-        badge.add_css_class("unread-badge");
-        badge.set_hexpand(false);
-        box_.append(&badge);
+    // Like the phone: name and time, over the newest message.
+    let small = |text: &str| {
+        let label = gtk::Label::builder()
+            .label(text)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .css_classes(["dim-label"])
+            .build();
+        apply_text_scale(&label, 11.0);
+        label
+    };
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    top.append(&title_label);
+    if c.muted {
+        top.append(&muted_mark());
     }
+    if let Some(date) = c.last_message_date {
+        let when = small(&super::library::short_when(date));
+        when.set_ellipsize(gtk::pango::EllipsizeMode::None);
+        top.append(&when);
+    }
+    let lines = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    lines.add_css_class("chat-row-lines");
+    lines.append(&top);
+    let snippet = super::library::chat_snippet(c, &ui.contacts.borrow());
+    if !snippet.is_empty() {
+        // Two lines, as on the phone, and always their height.
+        let label = small(&snippet);
+        label.set_single_line_mode(false);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_lines(2);
+        label.set_height_request(34);
+        label.set_yalign(0.0);
+        label.set_hexpand(true);
+        lines.append(&label);
+    }
+    box_.append(&lines);
 
     box_.set_hexpand(true);
     row.append(&box_);
 
+    attach_chat_menu(ui, row.upcast_ref(), c, true);
+
+    // --- Long-press → enter selection mode and select this chat ---
+    let long_press = gtk::GestureLongPress::builder()
+        .touch_only(false)
+        .build();
+    let ui_lp = ui.clone();
+    let lp_chat_id = c.id;
+    let row_lp = row.clone();
+    long_press.connect_pressed(move |_gesture, _x, _y| {
+        ui_lp
+            .chat_selection
+            .borrow_mut()
+            .begin_select_from_long_press(lp_chat_id);
+        row_lp.add_css_class("chat-row-selected");
+    });
+    row.add_controller(long_press);
+
+    row
+}
+
+/// The crossed-out bell of a chat that doesn't notify.
+pub(super) fn muted_mark() -> gtk::Image {
+    gtk::Image::builder()
+        .icon_name("ob-muted-symbolic")
+        .pixel_size(12)
+        .tooltip_text("Muted")
+        .css_classes(["dim-label"])
+        .build()
+}
+
+/// The right-click menu of a chat, in the list or pinned above it.
+/// `selectable`: whether several can be picked, starting from this one.
+pub(super) fn attach_chat_menu(ui: &Ui, row: &gtk::Widget, c: &ChatSummary, selectable: bool) {
     // --- Right-click context menu ---
     let gesture_right = gtk::GestureClick::new();
     gesture_right.set_button(3);
     let ui_rc = ui.clone();
     let chat_id = c.id;
+    let pinned = c.pinned.is_some();
+    let (muted, hidden) = (c.muted, c.hidden);
     let row_for_popover = row.clone();
     gesture_right.connect_released(move |_gesture, _n, _x, _y| {
         let popover = gtk::Popover::builder()
             .autohide(true)
+            .css_classes(["chat-menu"])
             .build();
 
         let vbox = gtk::Box::builder()
@@ -529,7 +638,55 @@ pub(super) fn chat_row(ui: &Ui, c: &ChatSummary) -> gtk::Box {
 
         let selecting = ui_rc.chat_selection.borrow().is_selecting();
 
+        if !selecting && !hidden {
+            let pin_btn = gtk::Button::builder()
+                .label(if pinned { "Unpin" } else { "Pin" })
+                .css_classes(["flat"])
+                .build();
+            let (ui2, popover2) = (ui_rc.clone(), popover.clone());
+            pin_btn.connect_clicked(move |_| {
+                popover2.popdown();
+                ui2.set_pinned(chat_id, !pinned);
+            });
+            vbox.append(&pin_btn);
+        }
+
         if !selecting {
+            let button = |label: &str, act: Box<dyn Fn(&Ui)>| {
+                let button = gtk::Button::builder().label(label).css_classes(["flat"]).build();
+                let (ui2, popover2) = (ui_rc.clone(), popover.clone());
+                button.connect_clicked(move |_| {
+                    popover2.popdown();
+                    act(&ui2);
+                });
+                vbox.append(&button);
+            };
+            button(if muted { "Unmute" } else { "Mute" }, Box::new(move |ui| ui.set_muted(chat_id, !muted)));
+            button(if hidden { "Unhide" } else { "Hide" }, Box::new(move |ui| ui.hide_chat(chat_id, !hidden)));
+        }
+
+        if !selecting && !pinned && !hidden {
+            let spam = ui_rc.folder_of_chat(chat_id) == crate::filter::Folder::Spam;
+            let filtered = ui_rc.folder_of_chat(chat_id) != crate::filter::Folder::Messages;
+            let mut choices = Vec::new();
+            if filtered {
+                choices.push((if spam { "Not Spam" } else { "Keep in Messages" }, "inbox"));
+            }
+            if !spam {
+                choices.push(("Move to Spam", "spam"));
+            }
+            for (label, folder) in choices {
+                let button = gtk::Button::builder().label(label).css_classes(["flat"]).build();
+                let (ui2, popover2) = (ui_rc.clone(), popover.clone());
+                button.connect_clicked(move |_| {
+                    popover2.popdown();
+                    ui2.move_chat(chat_id, folder);
+                });
+                vbox.append(&button);
+            }
+        }
+
+        if selectable && !selecting {
             // "Select" — enter selection mode and select this chat.
             let select_btn = gtk::Button::builder()
                 .label("Select")
@@ -545,6 +702,21 @@ pub(super) fn chat_row(ui: &Ui, c: &ChatSummary) -> gtk::Box {
             });
             vbox.append(&select_btn);
         }
+
+        // Export: this chat, or all the selected ones.
+        let export_btn = gtk::Button::builder().css_classes(["flat"]).build();
+        export_btn.set_label(&if selecting {
+            format!("Export ({} selected)…", ui_rc.chat_selection.borrow().selected_chat_ids().len())
+        } else {
+            "Export…".to_string()
+        });
+        let (ui2, popover2) = (ui_rc.clone(), popover.clone());
+        export_btn.connect_clicked(move |_| {
+            popover2.popdown();
+            let ids = if selecting { ui2.chat_selection.borrow().selected_chat_ids() } else { vec![chat_id] };
+            ui2.show_export(ids);
+        });
+        vbox.append(&export_btn);
 
         // "Delete" (single when not selecting, all selected when selecting).
         let delete_label = if selecting {
@@ -578,24 +750,6 @@ pub(super) fn chat_row(ui: &Ui, c: &ChatSummary) -> gtk::Box {
         popover.popup();
     });
     row.add_controller(gesture_right);
-
-    // --- Long-press → enter selection mode and select this chat ---
-    let long_press = gtk::GestureLongPress::builder()
-        .touch_only(false)
-        .build();
-    let ui_lp = ui.clone();
-    let lp_chat_id = c.id;
-    let row_lp = row.clone();
-    long_press.connect_pressed(move |_gesture, _x, _y| {
-        ui_lp
-            .chat_selection
-            .borrow_mut()
-            .begin_select_from_long_press(lp_chat_id);
-        row_lp.add_css_class("chat-row-selected");
-    });
-    row.add_controller(long_press);
-
-    row
 }
 
 // ---------------------------------------------------------------
@@ -634,7 +788,12 @@ pub(super) fn message_widget(
     chip: Option<&gtk::Widget>,
 ) -> (gtk::Widget, Option<gtk::Widget>) {
     if ctx.m.is_from_me {
-        own_message(ctx, on_edit, on_retry, chip)
+        let sms = crate::store::is_sms(ctx.m.service.as_deref());
+        let (row, bubble) = own_message(ctx, on_reaction, on_edit, on_retry, chip);
+        if sms {
+            row.add_css_class("sms");
+        }
+        (row, bubble)
     } else {
         incoming_message(ctx, is_group, on_reaction, chip)
     }
@@ -651,19 +810,23 @@ fn reply_action_target(m: &StoredMessage, handles: &[String], contacts: &[Contac
     Some((m.guid.clone(), who, text, !m.attachments.is_empty()).to_variant())
 }
 
-/// A "Reply" button for a message's right-click popover; it fires
-/// `msg.reply` with `target` and closes the popover.
-fn reply_popover_button(target: &glib::Variant, popover: &gtk::Popover) -> gtk::Button {
-    let content = adw::ButtonContent::builder()
-        .icon_name("mail-reply-sender-symbolic")
-        .label("Reply")
-        .build();
-    let button = gtk::Button::builder().child(&content).css_classes(["flat"]).build();
-    button.set_action_name(Some("msg.reply"));
-    button.set_action_target_value(Some(target));
-    let popover = popover.clone();
-    button.connect_clicked(move |_| popover.popdown());
-    button
+/// Give `m`'s row its menu. Returns whether the message can be reacted to.
+fn message_menu(
+    row: &gtk::Box,
+    m: &StoredMessage,
+    on_reaction: Option<&Rc<ReactionHandler>>,
+    reply: Option<glib::Variant>,
+    edit: Option<Rc<dyn Fn()>>,
+    retry: Option<Rc<dyn Fn()>>,
+) -> bool {
+    let pick = on_reaction.cloned().map(|react| -> Rc<dyn Fn(reactions::Picked)> {
+        let (guid, text) = (m.guid.clone(), extract_target_text(m));
+        Rc::new(move |picked| react(guid.clone(), picked, text.clone()))
+    });
+    let can_react = pick.is_some();
+    let text = Some(body_text(m)).filter(|t| !t.trim().is_empty() && m.text.is_some());
+    reactions::attach_menu(row, reactions::MessageMenu { pick, reply, text, edit, retry });
+    can_react
 }
 
 /// The quote of the original at the top of a reply's bubble: who wrote it,
@@ -780,74 +943,20 @@ fn incoming_message(
         .spacing(6)
         .build();
 
-    // Build the reaction popover early (before the message body) so the text
-    // label's extra menu can share the same popover via the show_picker callback.
-    let show_picker: Option<Rc<dyn Fn()>> = on_reaction.map(|cb| {
-        let popover = gtk::Popover::builder()
-            .autohide(true)
-            .build();
-
-        let emoji_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(0)
-            .margin_start(4)
-            .margin_end(4)
-            .margin_top(4)
-            .margin_bottom(4)
-            .build();
-
-        let target_guid = m.guid.clone();
-        let target_text = extract_target_text(m);
-        for (i, entry) in REACTIONS.iter().enumerate() {
-            let btn = gtk::Button::builder()
-                .label(entry.emoji)
-                .css_classes(["flat", "circular"])
-                .build();
-            let cb = cb.clone();
-            let guid = target_guid.clone();
-            let text = target_text.clone();
-            let popover = popover.clone();
-            btn.connect_clicked(move |_| {
-                cb(guid.clone(), i, text.clone());
-                popover.popdown();
-            });
-            emoji_box.append(&btn);
-        }
-
-        if let Some(target) = reply_action_target(m, handles, contacts) {
-            emoji_box.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-            emoji_box.append(&reply_popover_button(&target, &popover));
-        }
-
-        popover.set_child(Some(&emoji_box));
-        popover.set_parent(&row);
-
-        // Right-click gesture on the row (fires on clicks outside the label).
-        let gesture = gtk::GestureClick::new();
-        gesture.set_button(3);
-        let popover2 = popover.clone();
-        gesture.connect_released(move |_gesture, _n, _x, _y| {
-            popover2.popup();
-        });
-        row.add_controller(gesture);
-
-        // Shared show-picker closure — called from both the row gesture and
-        // the label's "Reaction" extra menu item.
-        let picker: Rc<dyn Fn()> = Rc::new(move || popover.popup());
-        picker
-    });
+    let reply = reply_action_target(m, handles, contacts);
+    let can_react = message_menu(&row, m, on_reaction, reply.clone(), None, None);
 
     let (body_col, bubble_or_overlay) = message_body(
         m,
         false,
         previews,
         preview_cards,
-        show_picker.as_ref(),
+        can_react,
         None,
         None,
         chip,
         reply_quote(m, handles, contacts),
-        reply_action_target(m, handles, contacts).as_ref(),
+        reply.as_ref(),
     );
     line.append(&body_col);
     let timestamp = time_label(m);
@@ -864,6 +973,7 @@ fn incoming_message(
 /// Returns `(row_widget, bubble_or_overlay)`.
 fn own_message(
     ctx: MessageContext<'_>,
+    on_reaction: Option<&Rc<ReactionHandler>>,
     on_edit: Option<&Rc<EditHandler>>,
     on_retry: Option<&Rc<RetryHandler>>,
     chip: Option<&gtk::Widget>,
@@ -929,28 +1039,22 @@ fn own_message(
         None
     };
 
-    // Right-click outside the text (which has its own menu): Reply.
-    if let Some(target) = reply_action_target(m, handles, contacts) {
-        let popover = gtk::Popover::builder().autohide(true).build();
-        popover.set_child(Some(&reply_popover_button(&target, &popover)));
-        popover.set_parent(&row);
-        let gesture = gtk::GestureClick::new();
-        gesture.set_button(3);
-        gesture.connect_released(move |_, _, _, _| popover.popup());
-        row.add_controller(gesture);
-    }
+    // A message that never went out can't be reacted to.
+    let on_reaction = on_reaction.filter(|_| m.send_error.is_none());
+    let reply = reply_action_target(m, handles, contacts);
+    let can_react = message_menu(&row, m, on_reaction, reply.clone(), show_edit.clone(), show_retry.clone());
 
     let (body_col, bubble_or_overlay) = message_body(
         m,
         true,
         previews,
         preview_cards,
-        None,
+        can_react,
         show_edit.as_ref(),
         show_retry.as_ref(),
         chip,
         reply_quote(m, handles, contacts),
-        reply_action_target(m, handles, contacts).as_ref(),
+        reply.as_ref(),
     );
     line.append(&body_col);
 
@@ -974,7 +1078,7 @@ fn message_body(
     own: bool,
     previews: &std::collections::HashMap<(String, i64), MessageLinkPreview>,
     preview_cards: &Rc<RefCell<std::collections::HashMap<(String, i64), gtk::Widget>>>,
-    show_picker: Option<&Rc<dyn Fn()>>,
+    can_react: bool,
     show_edit: Option<&Rc<dyn Fn()>>,
     show_retry: Option<&Rc<dyn Fn()>>,
     chip: Option<&gtk::Widget>,
@@ -991,7 +1095,18 @@ fn message_body(
         })
         .build();
 
+    // Files still in iCloud: a click fetches them.
+    for att in m.attachments.iter().filter(|a| a.local_path.is_none()) {
+        col.append(&cloud_placeholder(att, own));
+        if let Some(part) = super::audio::transcript_part(att, own) {
+            col.append(&part);
+        }
+    }
+    // The last photo, video or sound, without the transcript below it.
+    let mut media: Option<gtk::Widget> = None;
+    let side = if own { gtk::Align::End } else { gtk::Align::Start };
     for group in group_attachments(&m.attachments) {
+        media = None;
         match group {
             AttachmentGroup::Single(att) => match att.kind() {
                 AttachmentKind::Image => {
@@ -1005,11 +1120,26 @@ fn message_body(
                 }
                 AttachmentKind::Video => {
                     if let Some(path) = att.local_path.as_deref() {
-                        col.append(&video_widget(path, att.width.zip(att.height)));
+                        let video = video_widget(path, att.width.zip(att.height), super::audio::Captions::of(&att));
+                        video.set_halign(side);
+                        col.append(&video);
+                        media = Some(video);
+                        if let Some(part) = super::audio::transcript_part(&att, own) {
+                            col.append(&part);
+                        }
                     }
                 }
                 AttachmentKind::Other => {
-                    col.append(&file_chip(&att, own));
+                    if att.local_path.is_some() && att.is_audio() {
+                        let audio = super::audio::audio_widget(&att, own);
+                        col.append(&audio);
+                        media = Some(audio);
+                        if let Some(part) = super::audio::transcript_part(&att, own) {
+                            col.append(&part);
+                        }
+                    } else if att.local_path.is_some() {
+                        col.append(&file_chip(&att, own));
+                    }
                 }
             },
             AttachmentGroup::LivePhoto { still, motion } => {
@@ -1032,6 +1162,7 @@ fn message_body(
                     col.append(&video_widget(
                         motion_path,
                         motion.width.zip(motion.height),
+                        Default::default(),
                     ));
                 }
             }
@@ -1049,12 +1180,23 @@ fn message_body(
     // An inline reply's quote of the original: at the top of the text
     // bubble, or above the attachments when there's no text.
     let mut quote = quote;
+    // Sender-generated link preview (iMessage rich link), in a box of its own
+    // so a reaction can sit on it. `refresh_link_card` swaps the card in that
+    // box, through `preview_cards`, without rebuilding the timeline.
+    let card_holder = preview.map(|preview| {
+        let card = link_preview_card(preview);
+        card.set_halign(side);
+        preview_cards.borrow_mut().insert((m.guid.clone(), 0), card.clone());
+        let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        holder.append(&card);
+        holder
+    });
     let bubble_or_overlay: Option<gtk::Widget> = if has_text || is_tapback {
         let bubble = bubble_box(own);
         if let Some(q) = quote.take() {
             bubble.append(&q);
         }
-        bubble.append(&bubble_label(&text, show_picker, show_edit, show_retry, reply));
+        bubble.append(&bubble_label(&text, can_react, show_edit, show_retry, reply));
         let result = bubble_with_chip(&bubble, own, chip);
         col.append(&result);
         Some(result)
@@ -1063,29 +1205,39 @@ fn message_body(
         if let Some(q) = quote.take() {
             bubble.append(&q);
         }
-        bubble.append(&bubble_label("(no text)", show_picker, show_edit, show_retry, reply));
+        bubble.append(&bubble_label("(no text)", can_react, show_edit, show_retry, reply));
         let result = bubble_with_chip(&bubble, own, chip);
         col.append(&result);
         Some(result)
     } else {
-        None
+        // Only photos, files or a link: a reaction sits on the last one.
+        if let Some(holder) = &card_holder {
+            col.append(holder);
+            media = None;
+        }
+        media.or_else(|| col.last_child()).map(|last| match chip {
+            Some(chip) => {
+                let before = last.prev_sibling();
+                col.remove(&last);
+                let result = wrap_bubble_in_overlay(&last, chip, own);
+                col.insert_child_after(&result, before.as_ref());
+                result
+            }
+            None => last,
+        })
     };
     if let Some(q) = quote {
         q.set_halign(if own { gtk::Align::End } else { gtk::Align::Start });
         col.prepend(&q);
     }
 
-    // Sender-generated link preview (iMessage rich link). The store already
-    // cached the thumbnail on disk; the renderer loads it from `image_path`
-    // asynchronously to avoid a sync decode on the main thread. Register the
-    // card in `preview_cards` so `refresh_link_card` can swap it in place on
-    // a placeholder→fillin without rebuilding the timeline.
-    if let Some(preview) = preview {
-        let card = link_preview_card(preview);
-        preview_cards
-            .borrow_mut()
-            .insert((m.guid.clone(), 0), card.clone());
-        col.append(&card);
+    // Below the text; without any, it's already in place.
+    if let Some(holder) = card_holder.filter(|_| has_text || is_tapback) {
+        col.append(&holder);
+    } else if preview.is_none() && has_text && !is_tapback {
+        if let Some(load) = super::link_preview::load_button(&m.guid, &text, own) {
+            col.append(&load);
+        }
     }
 
     (col.upcast(), bubble_or_overlay)
@@ -1096,6 +1248,47 @@ fn message_body(
 // ---------------------------------------------------------------
 
 /// A bubble with a file icon + name, for non-image (or undecodable) attachments.
+/// Stands in for an attachment that isn't on this computer.
+fn cloud_placeholder(att: &StoredAttachment, own: bool) -> gtk::Widget {
+    let photo = att.kind() == AttachmentKind::Image;
+    let icon = match att.kind() {
+        AttachmentKind::Image => "image-x-generic-symbolic",
+        AttachmentKind::Video => "video-x-generic-symbolic",
+        AttachmentKind::Other if att.is_audio() => "audio-x-generic-symbolic",
+        AttachmentKind::Other => "text-x-generic-symbolic",
+    };
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let image = gtk::Image::from_icon_name(icon);
+    row.append(&image);
+    if photo && att.cloud_record.is_some() {
+        image.set_pixel_size(32);
+        image.set_hexpand(true);
+        row.set_size_request(200, 150);
+    } else {
+        let mut text = att.name.clone().unwrap_or_else(|| "Attachment".to_string());
+        if let Some(size) = att.total_bytes.filter(|b| *b > 0) {
+            text = format!("{text} · {}", glib::format_size(size as u64));
+        }
+        let label = gtk::Label::builder()
+            .label(&text)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .max_width_chars(32)
+            .build();
+        row.append(&label);
+    }
+    let button = gtk::Button::builder().child(&row).css_classes(["cloud-file"]).build();
+    button.set_halign(if own { gtk::Align::End } else { gtk::Align::Start });
+    match (&att.cloud_record, &att.guid) {
+        (Some(_), Some(guid)) => {
+            button.set_tooltip_text(Some("Download from iCloud"));
+            button.set_action_name(Some("msg.fetch"));
+            button.set_action_target_value(Some(&guid.to_variant()));
+        }
+        _ => button.set_sensitive(false),
+    }
+    button.upcast()
+}
+
 fn file_chip(att: &StoredAttachment, own: bool) -> gtk::Widget {
     let bubble = bubble_box(own);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1110,139 +1303,54 @@ fn file_chip(att: &StoredAttachment, own: bool) -> gtk::Widget {
 // Bubble + chip overlay
 // ---------------------------------------------------------------
 
-/// A rounded bubble container; `own` selects blue-on-white vs grey-on-dark.
-/// Wrap the bubble in a `gtk::Fixed` so a reaction chip (if provided) can
-/// straddle the bubble's top corner — half on, half off (iMessage look).
-/// `GtkFixed` lets us position the chip at explicit coordinates; we compute
-/// the corner-straddling position from the bubble's allocation via a
-/// `connect_allocate` callback so the chip stays anchored as the bubble
-/// resizes. GTK CSS can't do this (no `position: absolute`/`top`/`right`),
-/// and `set_translate` isn't in the `gtk4 0.11` bindings, so `Fixed` is the
-/// only path that works.
-/// Wrap the bubble in a `GtkOverlay` so a reaction chip (if provided) can
-/// be placed at the bubble's top corner. The overlay's main child is the
-/// bubble itself — nothing wider — so the overlay sizes to the bubble. We
-/// use `connect_get_child_position` to return a `gdk::Rectangle` for the
-/// chip that places its *center* exactly at the bubble's top edge corner,
-/// so the chip straddles the edge — half on, half off (the iMessage
-/// tapback look). The rectangle is relative to the main child, and
-/// negative coordinates are legal here (this is NOT a CSS margin, so it
-/// doesn't trigger the negative-margin panic).
-///
-/// `connect_get_child_position` is a typed wrapper in `gtk4 0.11.3` that
-/// uses `connect_raw` internally — it does NOT go through `connect_local`
-/// by string name, so it doesn't panic with "Signal not found" the way
-/// the earlier `size-allocate` attempts did. The handler re-fires on
-/// every re-layout, so the position self-corrects if the first pass is
-/// imperfect.
-fn bubble_with_chip(bubble: &gtk::Box, own: bool, chip: Option<&gtk::Widget>) -> gtk::Widget {
-    let Some(c) = chip else {
-        return bubble.clone().upcast();
-    };
-    let overlay = gtk::Overlay::new();
-    overlay.set_child(Some(bubble));
-    overlay.set_hexpand(false);
-    overlay.set_halign(if own {
-        gtk::Align::End
-    } else {
-        gtk::Align::Start
-    });
-    c.set_valign(gtk::Align::Start);
-    c.set_halign(if own {
-        gtk::Align::Start
-    } else {
-        gtk::Align::End
-    });
-    overlay.add_overlay(c);
-    overlay.set_measure_overlay(c, false);
-    overlay.set_clip_overlay(c, false);
+/// How far reactions reach past the bubble's side, and down into it: not so
+/// far that they hide its text.
+const CHIP_OVER: i32 = 12;
+const CHIP_DIP: i32 = 10;
 
-    // Position the chip so its center is at the bubble's top edge corner.
-    // - incoming (own=false): top-RIGHT corner → x = bubble_w - chip_w/2
-    // - sent     (own=true):  top-LEFT  corner → x = -chip_w/2
-    // y is always -chip_h/2 (above the bubble's top edge).
-    let own_side = own;
-    // The closure must be `'static`, so clone the bubble (ref-counted by
-    // GTK internally — cheap) to move it into the closure.
-    let bubble_for_closure = bubble.clone();
-    overlay.connect_get_child_position(move |_overlay, child| {
-        let (_, chip_w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
-        let (_, chip_h, _, _) = child.measure(gtk::Orientation::Vertical, -1);
-        // Prefer the bubble's allocated width (which is the actual rendered
-        // width after CSS max-width/wrapping constraints) for accurate chip
-        // positioning on wide bubbles. Fall back to natural width on the
-        // first layout pass before allocation is known.
-        let bubble_w = {
-            let a = bubble_for_closure.width();
-            if a > 0 {
-                a
-            } else {
-                let (_, natural, _, _) =
-                    bubble_for_closure.measure(gtk::Orientation::Horizontal, -1);
-                natural
-            }
-        };
-        let y = -(chip_h / 2);
-        let x = if own_side {
-            -(chip_w / 2)
-        } else {
-            bubble_w - chip_w / 2
-        };
-        Some(gtk::gdk::Rectangle::new(x, y, chip_w, chip_h))
-    });
-
-    overlay.upcast()
+/// The room to leave above a bubble for its reactions.
+fn chip_room(chip: &gtk::Widget) -> i32 {
+    let stickers = std::iter::successors(chip.first_child(), |c| c.next_sibling()).any(|c| c.is::<gtk::Image>());
+    if stickers { STICKER_SIZE - CHIP_DIP } else { 15 }
 }
 
-/// Wrap `bubble` in a `gtk::Overlay` with `chip` as an overlay child positioned
-/// at the bubble's top corner (top-right for incoming, top-left for sent).
-/// This is the same logic as `bubble_with_chip` but takes a generic `gtk::Widget`
-/// for the bubble (not just `gtk::Box`) so it can work on the in-place update path.
-#[allow(deprecated, clippy::unnecessary_cast)]
+/// Where the reactions' left edge goes, relative to the bubble's. Like on the
+/// phone they hang over the corner away from the sender's side, always by the
+/// same amount, and more of them reach inwards. Ones wider than the bubble
+/// grow outwards instead, towards the middle of the window.
+fn chip_x(bubble_w: i32, chip_w: i32, own: bool) -> i32 {
+    if own {
+        (bubble_w - chip_w).min(-CHIP_OVER)
+    } else {
+        (bubble_w + CHIP_OVER - chip_w).max(0)
+    }
+}
+
+fn bubble_with_chip(bubble: &gtk::Box, own: bool, chip: Option<&gtk::Widget>) -> gtk::Widget {
+    match chip {
+        Some(chip) => wrap_bubble_in_overlay(bubble.upcast_ref(), chip, own),
+        None => bubble.clone().upcast(),
+    }
+}
+
+/// Wrap `bubble` in an overlay with its reactions, `chip`, on the top corner.
+/// The overlay takes the bubble's size, plus room above for what sticks out.
 pub(super) fn wrap_bubble_in_overlay(bubble: &gtk::Widget, chip: &gtk::Widget, own: bool) -> gtk::Widget {
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(bubble));
     overlay.set_hexpand(false);
-    overlay.set_halign(if own {
-        gtk::Align::End
-    } else {
-        gtk::Align::Start
-    });
-    chip.set_valign(gtk::Align::Start);
-    chip.set_halign(if own {
-        gtk::Align::Start
-    } else {
-        gtk::Align::End
-    });
+    overlay.set_halign(if own { gtk::Align::End } else { gtk::Align::Start });
+    overlay.set_margin_top(chip_room(chip));
     overlay.add_overlay(chip);
     overlay.set_measure_overlay(chip, false);
     overlay.set_clip_overlay(chip, false);
-
-    // Position the chip so its center is at the bubble's top edge corner.
-    let own_side = own;
-    let bubble_for_closure = bubble.clone();
-    overlay.connect_get_child_position(move |_overlay, child| {
-        let (_, chip_w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
-        let (_, chip_h, _, _) = child.measure(gtk::Orientation::Vertical, -1);
-        let bubble_w = {
-            let a = bubble_for_closure.width();
-            if a > 0 {
-                a as i32
-            } else {
-                let (_, natural, _, _) =
-                    bubble_for_closure.measure(gtk::Orientation::Horizontal, -1);
-                natural
-            }
-        };
-        let y = -(chip_h / 2);
-        let x = if own_side {
-            -(chip_w / 2)
-        } else {
-            bubble_w - chip_w / 2
-        };
-        Some(gtk::gdk::Rectangle::new(x, y, chip_w, chip_h))
+    // Asked again on every layout. The overlay's own width is the bubble's
+    // full one; the bubble's `width()` would leave out its padding.
+    overlay.connect_get_child_position(move |overlay, child| {
+        let (_, w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+        let (_, h, _, _) = child.measure(gtk::Orientation::Vertical, -1);
+        Some(gtk::gdk::Rectangle::new(chip_x(overlay.width(), w, own), CHIP_DIP - h, w, h))
     });
-
     overlay.upcast()
 }
 
@@ -1280,6 +1388,7 @@ pub(super) fn apply_chip_change(
                     let prev_sibling = bubble_or_overlay.prev_sibling();
                     parent_box.remove(bubble_or_overlay);
                     let chip = reaction_chips_row(new_chips);
+                    chip.add_css_class("pop-in");
                     let overlay = wrap_bubble_in_overlay(bubble_or_overlay, &chip, is_from_me);
                     match prev_sibling {
                         Some(ref sibling) => {
@@ -1291,6 +1400,7 @@ pub(super) fn apply_chip_change(
                         bubble: overlay,
                         timestamp: o.get().timestamp.clone(),
                         is_from_me: o.get().is_from_me,
+                        who: o.get().who.clone(),
                         date: o.get().date,
                         chip: Some(chip),
                     });
@@ -1301,6 +1411,7 @@ pub(super) fn apply_chip_change(
                         if let Some(box_) = chip_widget.downcast_ref::<gtk::Box>() {
                             populate_chips_row(box_, new_chips);
                         }
+                        bubble_or_overlay.set_margin_top(chip_room(chip_widget));
                     }
                 }
                 // "Remove last chip" — had chip, no more reactions.
@@ -1309,6 +1420,7 @@ pub(super) fn apply_chip_change(
                         if let Some(box_) = chip_widget.downcast_ref::<gtk::Box>() {
                             populate_chips_row(box_, &[]); // clear
                         }
+                        bubble_or_overlay.set_margin_top(0);
                     }
                 }
                 // "Noop / state mismatch" — no chip, no chips to show (shouldn't occur)
@@ -1344,7 +1456,7 @@ pub(super) fn bubble_box(own: bool) -> gtk::Box {
 /// URLs in the text are rendered as clickable links that open in the system browser.
 fn bubble_label(
     text: &str,
-    show_picker: Option<&Rc<dyn Fn()>>,
+    can_react: bool,
     show_edit: Option<&Rc<dyn Fn()>>,
     show_retry: Option<&Rc<dyn Fn()>>,
     reply: Option<&glib::Variant>,
@@ -1361,7 +1473,9 @@ fn bubble_label(
         .build();
     apply_text_scale(&label, 13.0);
     label.connect_activate_link(|_, uri| {
-        open_uri(uri);
+        if !reactions::just_held() {
+            open_uri(uri);
+        }
         glib::Propagation::Stop // prevent default handler
     });
     // Register for click-outside clearing and wire up the cursor-moved hook
@@ -1383,14 +1497,9 @@ fn bubble_label(
         has_any = true;
     }
 
-    if let Some(picker) = show_picker {
-        let action_group = gtk::gio::SimpleActionGroup::new();
-        let open_action = gtk::gio::SimpleAction::new("open", None);
-        let picker = Rc::clone(picker);
-        open_action.connect_activate(move |_, _| picker());
-        action_group.add_action(&open_action);
-        label.insert_action_group("reaction", Some(&action_group));
-        menu.append(Some("Reaction"), Some("reaction.open"));
+    if can_react {
+        // The row's own action; see `reactions::attach_menu`.
+        menu.append(Some("React…"), Some("reaction.open"));
         has_any = true;
     }
 
@@ -1443,17 +1552,26 @@ pub(super) fn time_label(m: &StoredMessage) -> gtk::Label {
 // Scaffolding helpers
 // ---------------------------------------------------------------
 
-/// A toolbar-view page: header with `title`, `body` as content, optional bottom
-/// bar, and optional widgets packed at the start and end of the header.
+/// A page whose `body` runs under its header and optional bottom bar, which
+/// float over it. `heading` stands in for the title. The body has to leave room
+/// for the bars: see the toolbar view's `top-bar-height` and `bottom-bar-height`.
 pub(super) fn page(
     title: &str,
     body: &impl IsA<gtk::Widget>,
     bottom: Option<&gtk::Widget>,
     header_start: Option<&gtk::Widget>,
     header_end: Option<&gtk::Widget>,
-) -> adw::NavigationPage {
-    let toolbar = adw::ToolbarView::new();
+    heading: Option<&gtk::Widget>,
+) -> (adw::NavigationPage, adw::ToolbarView) {
+    let toolbar = adw::ToolbarView::builder()
+        .extend_content_to_top_edge(true)
+        .extend_content_to_bottom_edge(true)
+        .css_classes(["glass-page"])
+        .build();
     let header = adw::HeaderBar::new();
+    if heading.is_some() {
+        header.set_title_widget(heading);
+    }
     if let Some(w) = header_start {
         header.pack_start(w);
     }
@@ -1465,10 +1583,8 @@ pub(super) fn page(
     if let Some(b) = bottom {
         toolbar.add_bottom_bar(b);
     }
-    adw::NavigationPage::builder()
-        .title(title)
-        .child(&toolbar)
-        .build()
+    let page = adw::NavigationPage::builder().title(title).child(&toolbar).build();
+    (page, toolbar)
 }
 
 pub(super) fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
@@ -1488,12 +1604,18 @@ pub(super) fn install_css() {
     ONCE.call_once(|| {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(CSS);
+        // Focus lands on a message's text when its menu closes; that shouldn't
+        // highlight all of it.
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_label_select_on_focus(false);
+        }
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
                 &display,
                 &provider,
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
+            super::style::install(&display);
             // Bundled symbolic icons (e.g. the send arrow). Baked-in absolute
             // path so it resolves regardless of the working directory in dev.
             let theme = gtk::IconTheme::for_display(&display);
@@ -1535,6 +1657,8 @@ fn typing_bubble() -> gtk::Widget {
     bubble.add_css_class("bubble");
     bubble.add_css_class("bubble-in");
     bubble.add_css_class("typing-bubble");
+    bubble.add_css_class("tail");
+    bubble.add_css_class("msg-in");
     for i in 0..3 {
         let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         dot.set_size_request(8, 8);
@@ -1548,4 +1672,23 @@ fn typing_bubble() -> gtk::Widget {
         bubble.append(&dot);
     }
     bubble.upcast()
+}
+
+#[cfg(test)]
+mod chip_tests {
+    use super::*;
+
+    #[test]
+    fn reactions_hang_over_the_corner_by_the_same_amount() {
+        for (bubble, chips) in [(60, 30), (300, 30), (300, 120)] {
+            assert_eq!(chip_x(bubble, chips, false) + chips, bubble + CHIP_OVER);
+            assert_eq!(chip_x(bubble, chips, true), -CHIP_OVER);
+        }
+    }
+
+    #[test]
+    fn reactions_wider_than_the_bubble_grow_outwards() {
+        assert_eq!(chip_x(40, 120, false), 0);
+        assert_eq!(chip_x(40, 120, true) + 120, 40);
+    }
 }

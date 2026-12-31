@@ -40,21 +40,6 @@ impl super::Ui {
         self.reply_chip_title
             .set_text(&super::helpers::reply_banner_title(&target.who));
         self.reply_chip_text.set_text(&target.snippet);
-        // The bar takes room from the timeline. If it was showing its newest
-        // message (replying to the latest is the common case), keep that in
-        // view once the layout settles, rather than cutting it off.
-        let adj = self.scroller.vadjustment();
-        if !self.reply_chip.is_visible() && adj.value() >= adj.upper() - adj.page_size() - 8.0 {
-            let pending: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::new(RefCell::new(None));
-            let pending_in = pending.clone();
-            let id = adj.connect_changed(move |a| {
-                a.set_value((a.upper() - a.page_size()).max(0.0));
-                if let Some(id) = pending_in.borrow_mut().take() {
-                    a.disconnect(id);
-                }
-            });
-            *pending.borrow_mut() = Some(id);
-        }
         self.reply_chip.set_visible(true);
         *self.reply_target.borrow_mut() = Some(target);
         self.entry.grab_focus();
@@ -219,7 +204,33 @@ impl super::Ui {
         });
     }
 
+    /// A text that can't go out for a reason the user can do something about.
+    fn explain_text_failure(&self, e: &anyhow::Error) {
+        #[cfg(feature = "rustpush")]
+        for reason in [crate::protocol::NO_TEXT_FORWARDING, crate::protocol::NO_TEXT_REPLY] {
+            if e.to_string() == reason {
+                self.tell("Text Not Sent", reason);
+            }
+        }
+    }
+
+    /// Show whether the composer sends texts or iMessages.
+    pub(super) fn show_send_kind(&self, chat: &ChatSummary) {
+        let sms = crate::store::is_sms(chat.service.as_deref());
+        if sms {
+            self.compose_outer.add_css_class("sms");
+        } else {
+            self.compose_outer.remove_css_class("sms");
+        }
+        if !chat.participants.iter().any(|p| crate::store::is_placeholder(p)) {
+            self.entry.set_placeholder_text(Some(if sms { "Text Message" } else { "iMessage" }));
+        }
+    }
+
     pub(super) fn send_typing(&self, chat: &ChatSummary, typing: bool) {
+        if crate::store::is_sms(chat.service.as_deref()) {
+            return;
+        }
         let Some(my_handle) = self_handle(&chat.participants, &self.handles) else {
             return;
         };
@@ -334,113 +345,10 @@ impl super::Ui {
             let Some(chat) = self.open_summary.borrow().clone() else {
                 return;
             };
-            let Some(my_handle) = self_handle(&chat.participants, &self.handles) else {
-                eprintln!("no self handle in chat; cannot send");
-                return;
-            };
-            let path_str = att.path.to_string_lossy().into_owned();
-            let chat_ref = chat_ref_of(&chat);
-            let guid = new_guid();
-            let reply = self.take_reply_target();
-            let chat_id = chat.id;
-            let is_group = chat.is_group;
-            let text_for_msg = if text.is_empty() {
-                None
-            } else {
-                Some(text.clone())
-            };
-
-            // Optimistic record points at the chosen file so the image renders now.
-            let optimistic = IncomingMessage {
-                guid: guid.clone(),
-                chat: chat_ref.clone(),
-                sender: Some(my_handle.clone()),
-                is_from_me: true,
-                text: text_for_msg,
-                service: Some("iMessage".into()),
-                date: now_ms(),
-                pending: true,
-                reply_to_guid: reply.as_ref().map(|r| r.guid.clone()),
-                reply_part: reply.as_ref().map(|r| r.part.clone()),
-                attachments: vec![AttachmentRecord {
-                    guid: Some(format!("{guid}-0")),
-                    mime: Some(att.mime.clone()),
-                    name: Some(att.name.clone()),
-                    local_path: Some(path_str.clone()),
-                    part_index: Some(0),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-
-            let store = self.store.clone();
-            let store_for_send = store.clone(); // retained for inner callback
-            let backend = self.backend.clone();
-            let client = self.client.clone();
-            let connection = self.connection.clone();
-            let ui = self.clone();
-            let guid_inner = guid.clone();
             if !text.is_empty() {
                 entry.set_text("");
             }
-            gtk_bridge::spawn(
-                async move { store.apply(Ingest::Message(optimistic)).await },
-                move |res| {
-                    if let Err(e) = res {
-                        eprintln!("optimistic insert failed: {e:#}");
-                    }
-                    ui.reload_messages(chat_id, is_group);
-                    ui.reload_chats(|_| {});
-                    let store_inner = store_for_send.clone();
-                    let ui_inner = ui.clone();
-                    let guid_send = guid_inner.clone();
-                    gtk_bridge::spawn(
-                        async move {
-                            backend
-                                .send_attachment(
-                                    &client, &connection, &chat_ref, &my_handle, path_str,
-                                    att.mime, att.name, if text.is_empty() { None } else { Some(text) },
-                                    guid, reply,
-                                )
-                                .await?;
-                            Ok::<(), anyhow::Error>(())
-                        },
-                        move |res| {
-                            match res {
-                                Ok(()) => {
-                                    let store = store_inner.clone();
-                                    let ui = ui_inner.clone();
-                                    let guid = guid_send.clone();
-                                    gtk_bridge::spawn(
-                                        async move { store.mark_sent(&guid).await },
-                                        move |_| {
-                                            ui.reload_messages(chat_id, is_group);
-                                            ui.reload_chats(|_| {});
-                                        },
-                                    );
-                                }
-                                Err(e) => {
-                                    let category = crate::protocol::categorize_send_error(&e);
-                                    let store = store_inner.clone();
-                                    let ui = ui_inner.clone();
-                                    let guid = guid_send.clone();
-                                    gtk_bridge::spawn(
-                                        async move {
-                                            store
-                                                .apply(Ingest::SendFailed { guid, category })
-                                                .await
-                                        },
-                                        move |_| {
-                                            ui.reload_messages(chat_id, is_group);
-                                            ui.reload_chats(|_| {});
-                                        },
-                                    );
-                                }
-                            }
-                        },
-                    );
-                },
-            );
+            self.send_file(&chat, att, text);
             return;
         }
 
@@ -454,6 +362,116 @@ impl super::Ui {
         entry.set_text("");
         let reply = self.take_reply_target();
         self.send_text(&chat, text, reply);
+    }
+
+    /// Send a file to `chat`, with `text` as its caption.
+    pub(super) fn send_file(&self, chat: &ChatSummary, att: PendingAttachment, text: String) {
+        let Some(my_handle) = self_handle(&chat.participants, &self.handles) else {
+            eprintln!("no self handle in chat; cannot send");
+            return;
+        };
+        let path_str = att.path.to_string_lossy().into_owned();
+        let chat_ref = chat_ref_of(chat);
+        let guid = new_guid();
+        let reply = self.take_reply_target();
+        let chat_id = chat.id;
+        let is_group = chat.is_group;
+        let text_for_msg = if text.is_empty() {
+            None
+        } else {
+            Some(text.clone())
+        };
+
+        // Optimistic record points at the chosen file so the image renders now.
+        let optimistic = IncomingMessage {
+            guid: guid.clone(),
+            chat: chat_ref.clone(),
+            sender: Some(my_handle.clone()),
+            is_from_me: true,
+            text: text_for_msg,
+            service: Some(chat.service.clone().unwrap_or_else(|| "iMessage".into())),
+            date: now_ms(),
+            pending: true,
+            reply_to_guid: reply.as_ref().map(|r| r.guid.clone()),
+            reply_part: reply.as_ref().map(|r| r.part.clone()),
+            attachments: vec![AttachmentRecord {
+                guid: Some(format!("{guid}-0")),
+                mime: Some(att.mime.clone()),
+                name: Some(att.name.clone()),
+                local_path: Some(path_str.clone()),
+                part_index: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let store = self.store.clone();
+        let store_for_send = store.clone(); // retained for inner callback
+        let backend = self.backend.clone();
+        let client = self.client.clone();
+        let connection = self.connection.clone();
+        let ui = self.clone();
+        let guid_inner = guid.clone();
+        gtk_bridge::spawn(
+            async move { store.apply(Ingest::Message(optimistic)).await },
+            move |res| {
+                if let Err(e) = res {
+                    eprintln!("optimistic insert failed: {e:#}");
+                }
+                ui.reload_messages(chat_id, is_group);
+                ui.reload_chats(|_| {});
+                let store_inner = store_for_send.clone();
+                let ui_inner = ui.clone();
+                let guid_send = guid_inner.clone();
+                gtk_bridge::spawn(
+                    async move {
+                        backend
+                            .send_attachment(
+                                &client, &connection, &chat_ref, &my_handle, path_str,
+                                att.mime, att.name, if text.is_empty() { None } else { Some(text) },
+                                guid, reply,
+                            )
+                            .await?;
+                        Ok::<(), anyhow::Error>(())
+                    },
+                    move |res| {
+                        match res {
+                            Ok(()) => {
+                                let store = store_inner.clone();
+                                let ui = ui_inner.clone();
+                                let guid = guid_send.clone();
+                                gtk_bridge::spawn(
+                                    async move { store.mark_sent(&guid).await },
+                                    move |_| {
+                                        ui.reload_messages(chat_id, is_group);
+                                        ui.reload_chats(|_| {});
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!("send failed: {e:#}");
+                                ui.explain_text_failure(&e);
+                                let category = crate::protocol::categorize_send_error(&e);
+                                let store = store_inner.clone();
+                                let ui = ui_inner.clone();
+                                let guid = guid_send.clone();
+                                gtk_bridge::spawn(
+                                    async move {
+                                        store
+                                            .apply(Ingest::SendFailed { guid, category })
+                                            .await
+                                    },
+                                    move |_| {
+                                        ui.reload_messages(chat_id, is_group);
+                                        ui.reload_chats(|_| {});
+                                    },
+                                );
+                            }
+                        }
+                    },
+                );
+            },
+        );
     }
 
     /// The reply the next send answers, clearing the bar.
@@ -481,7 +499,7 @@ impl super::Ui {
             sender: Some(my_handle.clone()),
             is_from_me: true,
             text: Some(text.clone()),
-            service: Some("iMessage".into()),
+            service: Some(chat.service.clone().unwrap_or_else(|| "iMessage".into())),
             date: now_ms(),
             pending: true,
             reply_to_guid: reply.as_ref().map(|r| r.guid.clone()),
@@ -557,80 +575,102 @@ impl super::Ui {
         );
     }
 
-    /// Send a tapback reaction to a target message. The optimistic insert +
-    /// network send pattern mirrors `send_text`.
+    /// React to a message: shown at once, then sent. Picking the reaction I
+    /// already have takes it back, as on the iPhone.
     #[cfg(feature = "rustpush")]
-    fn send_reaction(&self, target_guid: &str, index: usize, target_text: &str) {
-        let reaction = match index {
-            0 => Reaction::Heart,
-            1 => Reaction::Like,
-            2 => Reaction::Dislike,
-            3 => Reaction::Laugh,
-            4 => Reaction::Emphasize,
-            5 => Reaction::Question,
-            _ => return,
-        };
-        let reaction_msg = ReactMessageType::React {
-            reaction,
-            enable: true,
-        };
-
+    fn send_reaction(&self, target_guid: &str, picked: reactions::Picked, target_text: &str) {
         let Some(chat) = self.open_summary.borrow().clone() else {
             return;
         };
+        if crate::store::is_sms(chat.service.as_deref()) {
+            return self.tell("Reactions Need iMessage", "This conversation uses text messages. Reply with a message instead.");
+        }
         let Some(my_handle) = self_handle(&chat.participants, &self.handles) else {
             eprintln!("no self handle in chat; cannot send reaction");
             return;
         };
         let chat_ref = chat_ref_of(&chat);
-
-        let tapback = Tapback {
+        let mut tapback = Tapback {
             guid: new_guid(),
             chat: chat_ref.clone(),
             sender: Some(my_handle.clone()),
             is_from_me: true,
             date: now_ms(),
             associated_guid: target_guid.to_string(),
-            associated_part: None,
-            associated_type: 2000 + index as i64,
+            associated_part: Some("0".into()),
+            associated_type: 1000,
+            detail: None,
         };
 
         let store = self.store.clone();
         let backend = self.backend.clone();
         let client = self.client.clone();
+        let connection = self.connection.clone();
         let ui = self.clone();
-        let guid_owned = target_guid.to_string();
-        let text_owned = target_text.to_string();
-        let chat_id = chat.id;
-        let is_group = chat.is_group;
+        let target = target_guid.to_string();
+        let text = target_text.to_string();
+        let (chat_id, is_group) = (chat.id, chat.is_group);
+        let undo = tapback.guid.clone();
+        let undo_store = store.clone();
 
         gtk_bridge::spawn(
-            async move { store.apply(Ingest::Tapback(tapback)).await },
-            move |res| {
-                if let Err(e) = res {
-                    eprintln!("optimistic tapback insert failed: {e:#}");
+            async move {
+                let mut enable = true;
+                if let Some((index, emoji)) = picked.stored() {
+                    let mine = crate::store::my_reaction(&store.tapbacks_for_chat(chat_id).await?, &target);
+                    enable = mine != Some((index, emoji.clone()));
+                    tapback.associated_type = if enable { 2000 } else { 3000 } + index as i64;
+                    tapback.detail = emoji;
+                } else if let reactions::Picked::Sticker(path) = &picked {
+                    tapback.detail = Some(path.to_string_lossy().into_owned());
                 }
+                store.apply(Ingest::Tapback(tapback.clone())).await?;
+                Ok::<_, anyhow::Error>((tapback, enable, picked, target))
+            },
+            move |stored| {
+                let (tapback, enable, picked, target) = match stored {
+                    Ok(stored) => stored,
+                    Err(e) => return eprintln!("reaction insert failed: {e:#}"),
+                };
                 ui.reload_messages(chat_id, is_group);
-                ui.reload_chats(|_| {});
                 gtk_bridge::spawn(
                     async move {
+                        let reaction = match picked {
+                            reactions::Picked::Sticker(path) => {
+                                let path = path.to_string_lossy().into_owned();
+                                return backend
+                                    .send_sticker(
+                                        &client, &connection, &chat_ref, &my_handle, &target, &text, path,
+                                        tapback.guid,
+                                    )
+                                    .await;
+                            }
+                            reactions::Picked::Emoji(emoji) => Reaction::Emoji(emoji),
+                            reactions::Picked::Classic(index) => match index {
+                                0 => Reaction::Heart,
+                                1 => Reaction::Like,
+                                2 => Reaction::Dislike,
+                                3 => Reaction::Laugh,
+                                4 => Reaction::Emphasize,
+                                _ => Reaction::Question,
+                            },
+                        };
+                        let reaction = ReactMessageType::React { reaction, enable };
                         backend
-                            .send_reaction(
-                                &client,
-                                &chat_ref,
-                                &my_handle,
-                                &guid_owned,
-                                None,
-                                &text_owned,
-                                &reaction_msg,
-                            )
-                            .await?;
-                        Ok::<(), anyhow::Error>(())
+                            .send_reaction(&client, &chat_ref, &my_handle, &target, None, &text, &reaction)
+                            .await
                     },
-                    move |res| {
-                        if let Err(e) = res {
-                            eprintln!("reaction send failed: {e:#}");
-                        }
+                    move |sent| {
+                        let Err(e) = sent else { return };
+                        // It didn't go out, so don't show it as if it had.
+                        log::warn!("reaction send failed: {e:#}");
+                        gtk_bridge::spawn(
+                            async move { undo_store.remove_reaction(undo).await },
+                            move |_| {
+                                ui.reload_messages(chat_id, is_group);
+                                ui.tell("Reaction Not Sent", "Check your connection, then try again.");
+                            },
+                        );
                     },
                 );
             },
@@ -724,14 +764,14 @@ impl super::Ui {
         #[cfg(feature = "rustpush")]
         {
             let ui = self.clone();
-            Some(Rc::new(move |guid, index, target_text| {
-                ui.send_reaction(&guid, index, &target_text)
+            Some(Rc::new(move |guid, picked, target_text| {
+                ui.send_reaction(&guid, picked, &target_text)
             }))
         }
         #[cfg(not(feature = "rustpush"))]
         {
-            Some(Rc::new(move |_guid, index, _target_text| {
-                eprintln!("reaction {} send skipped (rustpush feature disabled)", index);
+            Some(Rc::new(move |_guid, _picked, _target_text| {
+                eprintln!("reaction send skipped (rustpush feature disabled)");
             }))
         }
     }

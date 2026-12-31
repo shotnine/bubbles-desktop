@@ -24,6 +24,12 @@ pub use anyhow::Result;
 
 use crate::store::{ChatRef, IncomingMessage, SendErrorCategory, Store};
 
+/// Why a text can't be sent, in words for the user.
+#[cfg(feature = "rustpush")]
+pub const NO_TEXT_FORWARDING: &str = "No iPhone is set up to send texts for this computer. On the iPhone, check Text Message Forwarding in the Messages settings.";
+#[cfg(feature = "rustpush")]
+pub const NO_TEXT_REPLY: &str = "This sender can't be texted back.";
+
 /// Generates an opaque, cheaply-cloneable, `Send + Sync` handle type.
 macro_rules! opaque_handle {
     ($(#[$m:meta])* $name:ident) => {
@@ -253,6 +259,9 @@ pub enum RecvEvent {
     /// The identity resource registration state changed. Carried inline so the
     /// UI can update the registration badge / banner without a full re-query.
     Registration(RegistrationStatus),
+    /// Something happened to a FaceTime call.
+    #[cfg(feature = "rustpush")]
+    FaceTime(crate::facetime::Event),
     /// `count` pushed notifications were lost between the APNs socket and the
     /// store (buffer overflow or receiver lag). rustpush had already
     /// acknowledged them, so Apple will not resend; the only way to recover
@@ -393,6 +402,13 @@ pub trait Backend: Send + Sync {
         notify: async_channel::Sender<RecvEvent>,
     ) -> std::sync::Arc<tokio::sync::Notify>;
 
+    /// FaceTime, once the receive loop is running. `None` on backends
+    /// without a live connection.
+    #[cfg(feature = "rustpush")]
+    fn facetime(&self) -> Option<std::sync::Arc<crate::facetime::FaceTime>> {
+        None
+    }
+
     // --- 7. send ---
 
     /// Send a text message to `chat` as `my_handle`. Returns the locally
@@ -420,6 +436,23 @@ pub trait Backend: Send + Sync {
         target_text: &str,
         reaction: &ReactMessageType,
     ) -> Result<()>;
+
+    /// Stick the picture at `path` on a message. `guid` is the new sticker's.
+    #[cfg(feature = "rustpush")]
+    #[allow(clippy::too_many_arguments)]
+    async fn send_sticker(
+        &self,
+        _client: &ImClient,
+        _connection: &Connection,
+        _chat: &ChatRef,
+        _my_handle: &str,
+        _target_guid: &str,
+        _target_text: &str,
+        _path: String,
+        _guid: String,
+    ) -> Result<()> {
+        Err(anyhow::anyhow!("stickers aren't supported here"))
+    }
 
     /// Send an edit to a previously-sent message in `chat`.
     #[cfg(feature = "rustpush")]
@@ -551,6 +584,20 @@ pub trait Backend: Send + Sync {
         cutoff_ms: i64,
         force: bool,
     ) -> crate::sync::SyncResult;
+
+    /// Bring the local copy of the account's iCloud contacts up to date.
+    /// Returns whether anything changed.
+    async fn sync_contacts(&self) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Download one attachment from iCloud into the attachments folder.
+    async fn download_cloud_attachment(
+        &self,
+        _attachment: &crate::store::StoredAttachment,
+    ) -> std::result::Result<std::path::PathBuf, String> {
+        Err("not available".into())
+    }
 
     // --- 9. keychain clique setup ---
 

@@ -5,6 +5,7 @@
 //! All types/functions from the parent are available via `use super::*`.
 
 use super::*;
+use crate::filter::Folder;
 
 // ---------------------------------------------------------------------------
 // ChatSelectionState — pure state machine for the chat-list selection mode
@@ -74,9 +75,61 @@ impl ChatSelectionState {
     }
 }
 
-/// True when two chat summaries render identically in the sidebar. The
-/// ordering timestamp is deliberately ignored: an open chat receiving a message
-/// only bumps `last_message_date`, which changes nothing on screen.
+/// One row of the sidebar's list.
+pub(super) enum SidebarRow {
+    /// Always first: the pinned chats, if any, under room for the header.
+    Pins(Vec<ChatSummary>),
+    Chat(ChatSummary),
+    /// Always last: room for the floating search bar.
+    End,
+}
+
+impl SidebarRow {
+    fn key(&self) -> i64 {
+        match self {
+            SidebarRow::Pins(_) => -1,
+            SidebarRow::Chat(c) => c.id,
+            SidebarRow::End => -2,
+        }
+    }
+
+    fn looks_like(&self, other: &SidebarRow) -> bool {
+        match (self, other) {
+            (SidebarRow::Pins(a), SidebarRow::Pins(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| sidebar_fields_equal(a, b))
+            }
+            (SidebarRow::Chat(a), SidebarRow::Chat(b)) => sidebar_fields_equal(a, b),
+            (SidebarRow::End, SidebarRow::End) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The list's rows for `chats`, which have the pinned ones first.
+pub(super) fn sidebar_rows(chats: &[ChatSummary]) -> Vec<SidebarRow> {
+    let (pinned, rest) = chats.split_at(super::pins::pin_count(chats));
+    let mut rows = Vec::with_capacity(rest.len() + 2);
+    rows.push(SidebarRow::Pins(pinned.to_vec()));
+    rows.extend(rest.iter().cloned().map(SidebarRow::Chat));
+    rows.push(SidebarRow::End);
+    rows
+}
+
+/// The chat shown at `row` of the list.
+pub(super) fn chat_at_row(chats: &[ChatSummary], row: usize) -> Option<&ChatSummary> {
+    chats[super::pins::pin_count(chats)..].get(row.checked_sub(1)?)
+}
+
+/// Where the list shows chat `id`; pinned ones have no row of their own.
+pub(super) fn row_of_chat(chats: &[ChatSummary], id: i64) -> Option<u32> {
+    let rest = &chats[super::pins::pin_count(chats)..];
+    rest.iter().position(|c| c.id == id).map(|i| i as u32 + 1)
+}
+
+/// Stands for the menu item that changes the passcode, which is no list.
+const PASSCODE: &str = "passcode";
+
+/// True when two chat summaries render identically in the sidebar.
 fn sidebar_fields_equal(a: &ChatSummary, b: &ChatSummary) -> bool {
     a.id == b.id
         && a.key == b.key
@@ -87,6 +140,9 @@ fn sidebar_fields_equal(a: &ChatSummary, b: &ChatSummary) -> bool {
         && a.unread == b.unread
         && a.custom_name == b.custom_name
         && a.custom_avatar_path == b.custom_avatar_path
+        && a.last_message == b.last_message
+        && a.last_message_date == b.last_message_date
+        && a.muted == b.muted
 }
 
 // ---------------------------------------------------------------------------
@@ -119,15 +175,30 @@ impl super::Ui {
                 ui.chat_selection.borrow_mut().clear();
                 if was_open_deleted {
                     // Close the deleted chat: show the empty state.
-                    *ui.open_summary.borrow_mut() = None;
-                    ui.content_stack.set_visible_child_name("empty");
-                    ui.rename_button.set_sensitive(false);
-                    ui.compose_outer.set_visible(false);
-                    clear_box(&ui.msg_container);
+                    ui.close_open_chat();
                 }
                 ui.reload_chats(|_| {});
             },
         );
+    }
+
+    /// Back to no chat being open.
+    pub(super) fn close_open_chat(&self) {
+        *self.open_summary.borrow_mut() = None;
+        self.refresh_wall();
+        self.content_stack.set_visible_child_name("empty");
+        self.content_page.set_title("");
+        clear_box(&self.header_face);
+        self.rename_button.set_sensitive(false);
+        self.library_button.set_sensitive(false);
+        self.call_buttons.set_sensitive(false);
+        self.compose_outer.set_visible(false);
+        clear_box(&self.msg_container);
+        self.unread_pill.set_visible(false);
+        self.latest_pill.set_visible(false);
+        self.split.set_show_content(false);
+        self.mark_open_row();
+        self.mark_open_pin();
     }
 
     /// Delete a single chat (when not in selection mode).
@@ -150,15 +221,102 @@ impl super::Ui {
                     return;
                 }
                 if was_open {
-                    *ui.open_summary.borrow_mut() = None;
-                    ui.content_stack.set_visible_child_name("empty");
-                    ui.rename_button.set_sensitive(false);
-                    ui.compose_outer.set_visible(false);
-                    clear_box(&ui.msg_container);
+                    ui.close_open_chat();
                 }
                 ui.reload_chats(|_| {});
             },
         );
+    }
+
+    fn folder_of(&self, chat: &ChatSummary) -> Folder {
+        let contacts = self.contacts.borrow();
+        crate::filter::folder_of(chat, || {
+            chat.participants
+                .iter()
+                .filter(|p| !self.handles.iter().any(|h| h.eq_ignore_ascii_case(p)))
+                .any(|p| crate::contacts::find_contact(&contacts, p).is_some())
+        })
+    }
+
+    /// The list a chat is in now.
+    pub(super) fn folder_of_chat(&self, id: i64) -> Folder {
+        self.chats.borrow().iter().find(|c| c.id == id).map(|c| self.folder_of(c)).unwrap_or_default()
+    }
+
+    /// The chats of the list that is open. Also puts the lists there are in
+    /// the filter menu, with how many unread ones the open lists have.
+    fn shown_chats(&self, all: &[ChatSummary]) -> Vec<ChatSummary> {
+        let any_hidden = all.iter().any(|c| c.hidden);
+        if self.folder.get() == Folder::Hidden && !any_hidden {
+            // The last one was just put back.
+            self.hidden_open.set(false);
+            self.folder.set(Folder::Messages);
+            self.folder_action.set_state(&Folder::Messages.name().to_variant());
+        }
+        let open = self.folder.get();
+        self.show_folder_name(open);
+        let mut unread = [0usize; Folder::ALL.len()];
+        let shown = all
+            .iter()
+            .filter(|c| {
+                let folder = self.folder_of(c);
+                unread[folder as usize] += usize::from(c.unread > 0);
+                folder == open
+            })
+            .cloned()
+            .collect();
+        let filtering = crate::filter::is_on();
+        self.filter_button.set_visible(filtering || any_hidden);
+        let lists: Vec<(String, &str)> = Folder::ALL
+            .into_iter()
+            .filter(|folder| match folder {
+                Folder::Messages => true,
+                Folder::Codes | Folder::Spam => filtering,
+                Folder::Hidden => any_hidden,
+            })
+            .map(|folder| match unread[folder as usize] {
+                n if n > 0 && folder != Folder::Hidden => (format!("{} ({n} unread)", folder.name()), folder.name()),
+                _ => (folder.name().to_string(), folder.name()),
+            })
+            .collect();
+        let mut lists = lists;
+        if open == Folder::Hidden {
+            lists.push(("Change Passcode…".into(), PASSCODE));
+        }
+        if *self.lists.borrow() != lists {
+            self.filter_menu.remove_all();
+            for (label, name) in &lists {
+                if *name == PASSCODE {
+                    let section = gtk::gio::Menu::new();
+                    section.append(Some(label), Some("menu.hidden-passcode"));
+                    self.filter_menu.append_section(None, &section);
+                } else {
+                    self.filter_menu.append(Some(label), Some(&format!("menu.folder::{name}")));
+                }
+            }
+            *self.lists.borrow_mut() = lists;
+        }
+        shown
+    }
+
+    fn show_folder_name(&self, folder: Folder) {
+        self.sidebar_page.set_title(folder.name());
+        if folder == Folder::Messages {
+            self.filter_button.remove_css_class("filtering");
+        } else {
+            self.filter_button.add_css_class("filtering");
+        }
+    }
+
+    /// Put a chat in the list the user chose, for good.
+    pub(super) fn move_chat(&self, id: i64, folder: &'static str) {
+        let (store, ui) = (self.store.clone(), self.clone());
+        gtk_bridge::spawn(async move { store.set_chat_folder(id, folder).await }, move |res| {
+            if let Err(e) = res {
+                log::error!("could not move the chat: {e:#}");
+            }
+            ui.reload_chats(|_| {});
+        });
     }
 
     pub(super) fn reload_chats(&self, on_chats: impl FnOnce(&[ChatSummary]) + 'static) {
@@ -185,25 +343,23 @@ impl super::Ui {
             // existing BoxedAnyObjects for unchanged rows, and skip the model
             // update entirely when nothing visible changed. A splice of the whole
             // 1,500-chat model on every message was the main source of jank.
-            let old_chats = std::mem::take(&mut *ui.chats.borrow_mut());
             let old_objects = std::mem::take(&mut *ui.chat_objects.borrow_mut());
             let old_positions: HashMap<i64, usize> =
-                old_chats.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
-            let same_order = old_chats.len() == chats.len()
-                && old_chats.iter().zip(chats.iter()).all(|(a, b)| a.id == b.id);
-            let mut objects: Vec<glib::BoxedAnyObject> = Vec::with_capacity(chats.len());
+                old_objects.iter().enumerate().map(|(i, o)| (o.borrow::<SidebarRow>().key(), i)).collect();
+            let shown = ui.shown_chats(&chats);
+            let rows = sidebar_rows(&shown);
+            let same_order = old_objects.len() == rows.len()
+                && old_objects.iter().zip(&rows).all(|(a, b)| a.borrow::<SidebarRow>().key() == b.key());
+            let mut objects: Vec<glib::BoxedAnyObject> = Vec::with_capacity(rows.len());
             let mut changed_rows: Vec<usize> = Vec::new();
-            for (i, chat) in chats.iter().enumerate() {
-                if let Some(&old_idx) = old_positions.get(&chat.id) {
-                    if sidebar_fields_equal(&old_chats[old_idx], chat) {
-                        if let Some(obj) = old_objects.get(old_idx) {
-                            objects.push(obj.clone());
-                            continue;
-                        }
-                    }
+            for (i, row) in rows.into_iter().enumerate() {
+                let old = old_positions.get(&row.key()).map(|&at| &old_objects[at]);
+                if let Some(old) = old.filter(|o| o.borrow::<SidebarRow>().looks_like(&row)) {
+                    objects.push(old.clone());
+                    continue;
                 }
                 changed_rows.push(i);
-                objects.push(glib::BoxedAnyObject::new(chat.clone()));
+                objects.push(glib::BoxedAnyObject::new(row));
             }
 
             let adj = ui.chat_list.vadjustment();
@@ -222,13 +378,7 @@ impl super::Ui {
             }
             *ui.chat_objects.borrow_mut() = objects;
             // Keep the open chat highlighted across refreshes.
-            let open_pos = ui
-                .open_summary
-                .borrow()
-                .as_ref()
-                .and_then(|open| chats.iter().position(|c| c.id == open.id));
-            ui.chat_selection_model
-                .set_selected(open_pos.map_or(gtk::INVALID_LIST_POSITION, |i| i as u32));
+            ui.mark_open_row();
             if model_changed {
                 if let (Some(adj), Some(value)) = (adj, scroll) {
                     adj.set_value(value);
@@ -274,10 +424,11 @@ impl super::Ui {
                 chats.iter().filter(|c| c.unread == 0).map(|c| c.id).collect()
             } else {
                 let notified = ui.notified_chats.borrow();
+                let notes = ui.notified_notes.borrow();
                 notified
                     .iter()
                     .copied()
-                    .filter(|&id| !chats.iter().any(|c| c.id == id && c.unread > 0))
+                    .filter(|&id| !notes.contains(&id) && !chats.iter().any(|c| c.id == id && c.unread > 0))
                     .collect()
             };
             let withdrawn = read_off.len();
@@ -292,6 +443,16 @@ impl super::Ui {
                 withdraw_started.elapsed().as_millis(),
                 crate::since_start_ms()
             );
+            // Someone may have moved from texts to iMessage, or back.
+            let changed = ui.open_summary.borrow_mut().as_mut().and_then(|open| {
+                let now = chats.iter().find(|c| c.id == open.id && c.service != open.service)?;
+                open.service = now.service.clone();
+                Some(now.clone())
+            });
+            if let Some(open) = changed {
+                ui.show_send_kind(&open);
+            }
+            *ui.shown.borrow_mut() = shown;
             *ui.chats.borrow_mut() = chats;
         });
     }
@@ -341,6 +502,9 @@ impl super::Ui {
 
         group.add(&name_row);
         group.add(&msg_row);
+        let from_row = self.address_row("From", None, self.new_chat_sender().as_deref());
+        from_row.set_visible(self.handles.len() > 1);
+        group.add(&from_row);
 
         // Error label shown when the recipient is invalid.
         let error_label = gtk::Label::new(Some("Enter a valid phone number or email"));
@@ -587,7 +751,8 @@ impl super::Ui {
                 } else {
                     Some(name.to_string())
                 };
-                ui.create_new_chat(&recipient, &text, name_owned);
+                let from = ui.handles.get(from_row.selected() as usize).cloned();
+                ui.create_new_chat(&recipient, &text, name_owned, from);
             } else {
                 dlg.close();
             }
@@ -608,8 +773,9 @@ impl super::Ui {
 
     /// Submit a new chat: ingest the optimistic message, set a custom name,
     /// fire the network send, and open the chat in the messages view.
-    pub(super) fn create_new_chat(&self, recipient: &str, text: &str, name: Option<String>) {
-        let my_handle = match self.handles.first().cloned() {
+    pub(super) fn create_new_chat(&self, recipient: &str, text: &str, name: Option<String>, from: Option<String>) {
+        let default = self.new_chat_sender();
+        let my_handle = match from.or_else(|| default.clone()) {
             Some(h) => h,
             None => {
                 eprintln!("no self handle; cannot create new chat");
@@ -633,7 +799,18 @@ impl super::Ui {
         let store = self.store.clone();
         let ui = self.clone();
         gtk_bridge::spawn(
-            async move { store.apply(Ingest::Message(msg)).await },
+            {
+                let key = new_key.clone();
+                // Another address than usual stays with the chat.
+                let picked = Some(my_handle.clone()).filter(|h| Some(h) != default.as_ref());
+                async move {
+                    store.apply(Ingest::Message(msg)).await?;
+                    if picked.is_some() {
+                        store.set_chat_sender(key, picked).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                }
+            },
             move |res| {
                 if let Err(e) = res {
                     eprintln!("optimistic insert failed for new chat: {e:#}");
@@ -705,6 +882,11 @@ impl super::Ui {
                 }
             },
         );
+    }
+
+    /// The address a new conversation starts from.
+    pub(super) fn new_chat_sender(&self) -> Option<String> {
+        crate::store::sender_for_new_chat(&self.handles, crate::store::send_from().as_deref())
     }
 
     /// A scaffold preferences dialog. The "Account" group hosts Sign Out; add
@@ -845,8 +1027,73 @@ impl super::Ui {
             }
         });
         display.add(&time_row);
+        let captions = adw::SwitchRow::builder()
+            .title("Video Captions")
+            .subtitle("Transcribe videos on this computer when you play them")
+            .active(crate::speech::captions_on())
+            .build();
+        captions.connect_active_notify(|row| crate::speech::set_captions(row.is_active()));
+        let playback = adw::PreferencesGroup::builder().title("Playback").build();
+        playback.add(&captions);
+        let choice = |title: &str, about: &str, on: bool, set: fn(&mut super::playback::Prefs, bool)| {
+            let row = adw::SwitchRow::builder().title(title).subtitle(about).active(on).build();
+            row.connect_active_notify(move |row| super::playback::change_prefs(|p| set(p, row.is_active())));
+            playback.add(&row);
+        };
+        let now = super::playback::prefs();
+        choice("Play Next Automatically", "After a voice message or video, go on with the next one in the chat", now.next, |p, on| p.next = on);
+        choice("Repeat Videos", "Start over at the end, instead of going on with the next one", now.repeat, |p, on| p.repeat = on);
+        choice("Remember Playback Speed", "Otherwise everything starts at normal speed", now.remember, |p, on| p.remember = on);
 
         page.add(&display);
+        page.add(&playback);
+        page.add(&self.looks_group());
+
+        let notifications = adw::PreferencesGroup::builder().title("Notifications").build();
+        let sound = adw::SwitchRow::builder()
+            .title("Notification Sound")
+            .subtitle("Play a sound from your system's sound theme for new messages")
+            .active(desktop_notify::has_sound())
+            .build();
+        sound.connect_active_notify(|row| desktop_notify::set_sound(row.is_active()));
+        notifications.add(&sound);
+        let filter = adw::SwitchRow::builder()
+            .title("Filter Codes and Spam")
+            .subtitle("Keeps them in lists of their own, under the filter button. Spam doesn't notify. Contacts and people you've written to are never filtered.")
+            .active(crate::filter::is_on())
+            .build();
+        let ui = self.clone();
+        filter.connect_active_notify(move |row| {
+            crate::filter::set_on(row.is_active());
+            ui.go_to_folder(Folder::Messages);
+        });
+        notifications.add(&filter);
+        page.add(&notifications);
+        page.add(&self.hidden_group());
+
+        // --- Messages: which of my addresses to use ---
+        if self.handles.len() > 1 {
+            let messages = adw::PreferencesGroup::builder()
+                .title("Messages")
+                .description("Used for new chats and for every one-to-one chat. Groups keep the address they have.")
+                .build();
+            let row = self.address_row("Send From", Some("Automatic"), crate::store::send_from().as_deref());
+            row.set_subtitle("Automatic replies from the address each chat last used");
+            let ui = self.clone();
+            row.connect_selected_notify(move |row| {
+                let address = (row.selected() as usize).checked_sub(1).and_then(|i| ui.handles.get(i)).cloned();
+                let path = glib::user_data_dir().join("bubbles").join(crate::sync::CONFIG_FILENAME);
+                let mut config = crate::sync::read_config(&path);
+                config.send_from = address.clone().unwrap_or_default();
+                if let Err(e) = crate::sync::write_config(&path, &config) {
+                    log::warn!("failed to write config: {e}");
+                }
+                crate::store::set_send_from(address);
+                ui.sender_changed();
+            });
+            messages.add(&row);
+            page.add(&messages);
+        }
 
         // --- Sync ---
         #[cfg(feature = "rustpush")]
@@ -1293,6 +1540,10 @@ impl super::Ui {
         let about = adw::AboutDialog::builder()
             .application_name("Bubbles")
             .version(env!("CARGO_PKG_VERSION"))
+            .comments("Unofficial, and not made or approved by Apple. Built on rustpush by the OpenBubbles project.")
+            .developers(["Chris Pouliot", "Daniel Patterson", "shotnine"])
+            .website("https://github.com/shotnine/bubbles-desktop")
+            .license("Server Side Public License, version 1")
             .build();
         if let Some(id) = gtk::gio::Application::default().and_then(|a| a.application_id()) {
             about.set_application_icon(id.as_str());

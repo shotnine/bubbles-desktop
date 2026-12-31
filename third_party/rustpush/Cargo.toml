@@ -10,6 +10,23 @@ macos-validation-data = ["dep:open-absinthe"]
 default = ["macos-validation-data"]
 
 [dependencies]
+# FaceTime transport (from upstream 3d95df5, at the versions it pins).
+h3 = { version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = "0.0.10"
+http = "1"
+quinn = { path = "../quinn/quinn" }
+rtc-media = { path = "../rtc/rtc-media" }
+rtc-rtp = { path = "../rtc/rtc-rtp" }
+rtc-rtcp = { path = "../rtc/rtc-rtcp" }
+rtc-shared = { path = "../rtc/rtc-shared" }
+rtc-srtp = { path = "../rtc/rtc-srtp" }
+rtc-stun = { path = "../rtc/rtc-stun" }
+rustls_psk = { package = "rustls", path = "../rustls/rustls" }
+mio = { version = "1.2.2", features = ["os-poll", "net"] }
+sansio = "1.0.1"
+tokio-util = { version = "0.7.19", features = ["rt"] }
+typed-arena = "2.0.2"
+
 plist = "1.7.0"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.11", features = ["json", "rustls-tls", "gzip", "stream", "rustls-tls-webpki-roots", "native-tls-vendored"] }
@@ -40,7 +57,7 @@ omnisette = { path = "./apple-private-apis/omnisette" }
 # re-vendoring rustpush, restore this override (the upstream path
 # "./open-absinthe" no longer resolves).
 open-absinthe = { path = "../../crates/open-absinthe", optional = true, features = ["serde"] }
-deku = "0.16.0"
+deku = "0.19.0"
 zip = { version = "2.1.5", default-features = false, features = ["deflate-zlib"] }
 rasn = "0.16.0"
 backon = "0.4.4"

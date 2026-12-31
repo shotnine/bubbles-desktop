@@ -14,6 +14,8 @@
 
 mod model;
 pub use model::*;
+mod search;
+pub use search::*;
 
 use std::path::Path;
 
@@ -225,6 +227,56 @@ pub fn migrate(c: &Connection) -> rusqlite::Result<()> {
         delete_funding_spam(c)?;
         v = 12;
     }
+    if v < 13 {
+        // Search, and attachments that are still only in iCloud.
+        c.execute_batch(search::DDL_V13)?;
+        v = 13;
+    }
+    if v < 14 {
+        // Emoji and sticker reactions. Also, reactions read from iCloud named
+        // their target as "p:0/<guid>", so none was shown on its message.
+        c.execute_batch(
+            "ALTER TABLE message ADD COLUMN reaction_detail TEXT;
+             UPDATE message SET reply_part = '0', associated_guid = substr(associated_guid, 4)
+                WHERE associated_guid LIKE 'bp:%';
+             UPDATE message SET
+                reply_part = substr(associated_guid, 3, instr(associated_guid, '/') - 3),
+                associated_guid = substr(associated_guid, instr(associated_guid, '/') + 1)
+                WHERE associated_guid LIKE 'p:%/%';",
+        )?;
+        v = 14;
+    }
+    if v < 15 {
+        // The address of ours picked for one chat.
+        c.execute_batch("ALTER TABLE chat ADD COLUMN send_from TEXT;")?;
+        v = 15;
+    }
+    if v < 16 {
+        // Pinned chats, by their order. Ours alone, like the custom name.
+        c.execute_batch("ALTER TABLE chat ADD COLUMN pinned INTEGER;")?;
+        v = 16;
+    }
+    if v < 17 {
+        c.execute_batch(search::DDL_V17)?;
+        v = 17;
+    }
+    if v < 18 {
+        // The list the user moved a chat to.
+        c.execute_batch("ALTER TABLE chat ADD COLUMN folder TEXT;")?;
+        v = 18;
+    }
+    if v < 19 {
+        // What arrived here directly had no name for its transcript to go by.
+        c.execute_batch(&format!("UPDATE attachment SET guid = {LOCAL_GUID} WHERE guid IS NULL;"))?;
+        v = 19;
+    }
+    if v < 20 {
+        c.execute_batch(
+            "ALTER TABLE chat ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE chat ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        v = 20;
+    }
     c.pragma_update(None, "user_version", v)?;
     Ok(())
 }
@@ -262,11 +314,13 @@ pub fn latest_unread_incoming(c: &Connection, chat_id: i64) -> rusqlite::Result<
 }
 
 /// The earliest unacknowledged inbound message — the boundary where the unread
-/// run begins. Used to place the "new messages" marker and scroll to it.
+/// run begins. Used to place the "new messages" marker and scroll to it, so
+/// reactions, which have no place of their own in the timeline, don't count.
 pub fn first_unread_incoming(c: &Connection, chat_id: i64) -> rusqlite::Result<Option<(String, i64)>> {
     c.query_row(
         "SELECT guid, date FROM message
          WHERE chat_id = ?1 AND is_from_me = 0 AND read_sent = 0
+           AND associated_guid IS NULL
          ORDER BY date ASC, id ASC LIMIT 1",
         params![chat_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -325,19 +379,53 @@ fn upsert_handle(c: &Connection, address: &str, is_me: bool) -> rusqlite::Result
     c.query_row("SELECT id FROM handle WHERE address = ?1", params![addr], |r| r.get(0))
 }
 
-fn upsert_chat(c: &Connection, chat: &ChatRef) -> rusqlite::Result<i64> {
-    let key = chat.key();
+fn upsert_chat(c: &Connection, chat: &ChatRef, date: i64) -> rusqlite::Result<i64> {
+    upsert_chat_as(c, chat, date, &my_handles())
+}
+
+/// `mine`: our own addresses. The newest message decides which of them the
+/// conversation uses, and so which one a reply is sent from.
+fn upsert_chat_as(c: &Connection, chat: &ChatRef, date: i64, mine: &[String]) -> rusqlite::Result<i64> {
+    let key = chat.key_for(mine);
     // Fill in a name/service we didn't have before, but never clobber with NULL.
     c.execute(
         "INSERT INTO chat(key, display_name, is_group, service) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(key) DO UPDATE SET
             display_name = COALESCE(excluded.display_name, chat.display_name),
             service      = COALESCE(excluded.service, chat.service)",
-        params![key, chat.display_name, chat.is_group() as i64, chat.service],
+        params![key, chat.display_name, chat.is_group_for(mine) as i64, chat.service],
     )?;
-    let chat_id: i64 =
-        c.query_row("SELECT id FROM chat WHERE key = ?1", params![key], |r| r.get(0))?;
-    for p in &chat.participants {
+    let (chat_id, newest): (i64, Option<i64>) = c.query_row(
+        "SELECT id, last_message_date FROM chat WHERE key = ?1",
+        params![key],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let is_mine = |p: &str| mine.iter().any(|m| m.eq_ignore_ascii_case(p));
+    let ours = chat.participants.iter().find(|p| is_mine(p));
+    let others = chat.participants.iter().filter(|p| !is_mine(p));
+    let listed = |p: &String| -> rusqlite::Result<bool> {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_participant cp JOIN handle h ON h.id = cp.handle_id
+             WHERE cp.chat_id = ?1 AND h.address = ?2)",
+            params![chat_id, p],
+            |r| r.get(0),
+        )
+    };
+    // Usually nothing changes, and then nothing is written.
+    let replaces = match ours {
+        Some(p) => newest.is_none_or(|n| date >= n) && !listed(p)?,
+        None => false,
+    };
+    if replaces {
+        for m in mine {
+            c.execute(
+                "DELETE FROM chat_participant WHERE chat_id = ?1
+                 AND handle_id IN (SELECT id FROM handle WHERE LOWER(address) = ?2)",
+                params![chat_id, m],
+            )?;
+        }
+    }
+    for p in others.chain(ours.filter(|_| replaces)) {
         let hid = upsert_handle(c, p, false)?;
         c.execute(
             "INSERT OR IGNORE INTO chat_participant(chat_id, handle_id) VALUES (?1, ?2)",
@@ -345,6 +433,63 @@ fn upsert_chat(c: &Connection, chat: &ChatRef) -> rusqlite::Result<i64> {
         )?;
     }
     Ok(chat_id)
+}
+
+/// Bring stored chats in line with [`ChatRef::key`]: earlier versions counted
+/// each of our addresses as another member, which made groups out of 1:1s and
+/// split conversations. Returns how many chats were merged into another.
+fn unify_chats(c: &mut Connection, mine: &[String]) -> rusqlite::Result<usize> {
+    let tx = c.transaction()?;
+    let mut by_key: std::collections::BTreeMap<String, Vec<(i64, bool)>> = Default::default();
+    let mut changed = false;
+    // Newest first, so the chat that is kept has the address used last.
+    for chat in query_chats(&tx)? {
+        let r = ChatRef { participants: chat.participants, ..Default::default() };
+        // Without members there is nothing better than the key it has.
+        let (key, group) = if r.participants.is_empty() {
+            (chat.key.clone(), chat.is_group)
+        } else {
+            (r.key_for(mine), r.is_group_for(mine))
+        };
+        changed |= key != chat.key || group != chat.is_group;
+        by_key.entry(key).or_default().push((chat.id, group));
+    }
+    if !changed {
+        return Ok(0);
+    }
+    // Keys are unique; step aside first so no two rows clash halfway.
+    tx.execute("UPDATE chat SET key = 'moving:' || id", [])?;
+    let mut merged = 0;
+    for (key, chats) in by_key {
+        let (keep, group) = chats[0];
+        for (old, _) in &chats[1..] {
+            tx.execute("UPDATE message SET chat_id = ?1 WHERE chat_id = ?2", params![keep, old])?;
+            tx.execute(
+                "UPDATE chat SET
+                    display_name = COALESCE(display_name, (SELECT display_name FROM chat WHERE id = ?2)),
+                    custom_name = COALESCE(custom_name, (SELECT custom_name FROM chat WHERE id = ?2)),
+                    pinned = CASE WHEN hidden OR (SELECT hidden FROM chat WHERE id = ?2) THEN NULL
+                        ELSE COALESCE(pinned, (SELECT pinned FROM chat WHERE id = ?2)) END,
+                    muted = muted OR (SELECT muted FROM chat WHERE id = ?2),
+                    hidden = hidden OR (SELECT hidden FROM chat WHERE id = ?2),
+                    custom_avatar_path =
+                        COALESCE(custom_avatar_path, (SELECT custom_avatar_path FROM chat WHERE id = ?2))
+                 WHERE id = ?1",
+                params![keep, old],
+            )?;
+            tx.execute("DELETE FROM chat_participant WHERE chat_id = ?1", params![old])?;
+            tx.execute("DELETE FROM chat WHERE id = ?1", params![old])?;
+            merged += 1;
+        }
+        tx.execute(
+            "UPDATE chat SET key = ?2, is_group = ?3, last_message_date = COALESCE(
+                (SELECT MAX(date) FROM message WHERE chat_id = ?1), last_message_date)
+             WHERE id = ?1",
+            params![keep, key, group as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(merged)
 }
 
 fn bump_chat_date(c: &Connection, chat_id: i64, date: i64) -> rusqlite::Result<()> {
@@ -357,7 +502,7 @@ fn bump_chat_date(c: &Connection, chat_id: i64, date: i64) -> rusqlite::Result<(
 }
 
 fn insert_message(c: &Connection, m: &IncomingMessage) -> rusqlite::Result<()> {
-    let chat_id = upsert_chat(c, &m.chat)?;
+    let chat_id = upsert_chat(c, &m.chat, m.date)?;
     let sender_id = match &m.sender {
         Some(a) => Some(upsert_handle(c, a, m.is_from_me)?),
         None => None,
@@ -378,6 +523,8 @@ fn insert_message(c: &Connection, m: &IncomingMessage) -> rusqlite::Result<()> {
         insert_attachments(c, c.last_insert_rowid(), &m.attachments)?;
     }
     if !newly_inserted {
+        // A rescan brings the attachments an older build left out.
+        attach_files(c, &m.guid, &m.attachments)?;
         relocate_from_placeholder(c, &m.guid, chat_id)?;
         // A modified record from an incremental CloudKit sync (an edit or an
         // unsend made on another device) carries the message's current text.
@@ -421,6 +568,9 @@ fn insert_message(c: &Connection, m: &IncomingMessage) -> rusqlite::Result<()> {
     bump_chat_date(c, chat_id, m.date)
 }
 
+/// SQL for a new name for an attachment that came without one.
+const LOCAL_GUID: &str = "'local-' || lower(hex(randomblob(12)))";
+
 fn insert_attachments(
     c: &Connection,
     msg_id: i64,
@@ -429,17 +579,20 @@ fn insert_attachments(
     for a in attachments {
         let (width, height) = attachment_dimensions(a);
         c.execute(
-            "INSERT INTO attachment
+            &format!("INSERT INTO attachment
                  (message_id, guid, mime_type, transfer_name, total_bytes,
                   local_path, width, height, part_index, is_sticker,
                   is_live_photo, pairing_id)
-              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+              VALUES (?1,COALESCE(?2, {LOCAL_GUID}),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
             params![
                 msg_id, a.guid, a.mime, a.name, a.total_bytes,
                 a.local_path, width, height, a.part_index, a.is_sticker as i64,
                 a.is_live_photo as i64, a.pairing_id
             ],
         )?;
+        if let Some(guid) = &a.guid {
+            search::link_cloud_attachment(c, guid)?;
+        }
     }
     Ok(())
 }
@@ -452,6 +605,9 @@ fn attach_files(
     guid: &str,
     attachments: &[AttachmentRecord],
 ) -> rusqlite::Result<()> {
+    if attachments.is_empty() {
+        return Ok(());
+    }
     let msg_id: Option<i64> = c
         .query_row(
             "SELECT id FROM message WHERE guid = ?1",
@@ -474,19 +630,35 @@ fn attach_files(
 }
 
 fn insert_tapback(c: &Connection, t: &Tapback) -> rusqlite::Result<()> {
-    let chat_id = upsert_chat(c, &t.chat)?;
+    let chat_id = upsert_chat(c, &t.chat, t.date)?;
     let sender_id = match &t.sender {
         Some(a) => Some(upsert_handle(c, a, t.is_from_me)?),
         None => None,
     };
+    // Seen again: fill in what an earlier version of the app left out. It
+    // kept emoji and sticker reactions as messages reading "Reacted 🎉 to …".
+    let known = c.execute(
+        "UPDATE message SET text = NULL, associated_guid = ?2, associated_type = ?3,
+            reply_part = COALESCE(?4, reply_part), reaction_detail = COALESCE(?5, reaction_detail)
+         WHERE guid = ?1 AND (associated_guid IS NOT ?2 OR associated_type IS NOT ?3
+            OR (?5 IS NOT NULL AND reaction_detail IS NULL)
+            OR (reaction_detail LIKE 'icloud:%' AND ?5 NOT LIKE 'icloud:%'))",
+        params![t.guid, t.associated_guid, t.associated_type, t.associated_part, t.detail],
+    )?;
+    if known > 0 {
+        c.execute(
+            "DELETE FROM attachment WHERE message_id = (SELECT id FROM message WHERE guid = ?1)",
+            params![t.guid],
+        )?;
+    }
     c.execute(
         "INSERT OR IGNORE INTO message
            (guid, chat_id, sender_handle_id, is_from_me, date,
-            associated_guid, associated_type, reply_part, item_type)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0)",
+            associated_guid, associated_type, reply_part, reaction_detail, item_type)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0)",
         params![
             t.guid, chat_id, sender_id, t.is_from_me as i64, t.date,
-            t.associated_guid, t.associated_type, t.associated_part
+            t.associated_guid, t.associated_type, t.associated_part, t.detail
         ],
     )?;
     if c.changes() == 0 {
@@ -531,7 +703,7 @@ fn relocate_from_placeholder(c: &Connection, guid: &str, new_chat_id: i64) -> ru
         params![new_chat_id],
         |r| r.get(0),
     )?;
-    if is_placeholder_key(&new_key) {
+    if is_placeholder_key(&new_key) && !new_key.starts_with(UNKNOWN_GROUP) {
         return Ok(());
     }
     c.execute(
@@ -574,17 +746,29 @@ fn misfiled_from_one_to_one(c: &Connection, old_chat: i64, new_chat: i64) -> rus
         params![old_chat, new_chat],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if old_is_group != 0 || new_is_group == 0 {
+    if new_is_group == 0 {
         return Ok(false);
     }
-    let outside_group: i64 = c.query_row(
-        "SELECT COUNT(*) FROM chat_participant
-         WHERE chat_id = ?1
-           AND handle_id NOT IN (SELECT handle_id FROM chat_participant WHERE chat_id = ?2)",
-        params![old_chat, new_chat],
-        |r| r.get(0),
-    )?;
-    Ok(outside_group == 0)
+    // Which of our own addresses each chat lists doesn't matter here.
+    let mine = my_handles();
+    let others = |chat: i64| -> rusqlite::Result<std::collections::HashSet<String>> {
+        c.prepare(
+            "SELECT LOWER(h.address) FROM chat_participant p JOIN handle h ON h.id = p.handle_id
+             WHERE p.chat_id = ?1",
+        )?
+        .query_map(params![chat], |r| r.get(0))?
+        .filter(|a| !a.as_ref().is_ok_and(|a: &String| mine.contains(a)))
+        .collect()
+    };
+    let (old, new) = (others(old_chat)?, others(new_chat)?);
+    if old_is_group == 0 {
+        return Ok(old.is_subset(&new));
+    }
+    // iCloud names the group. The member list the message was filed under
+    // before was that group's at another time, or had a former member added.
+    // Only when one list contains the other, and never to a placeholder.
+    let known = !new.iter().any(|a| is_placeholder(a));
+    Ok(known && (old.is_subset(&new) || new.is_subset(&old)))
 }
 
 fn is_placeholder_key(key: &str) -> bool {
@@ -899,24 +1083,87 @@ pub fn incoming_since(c: &Connection, date: i64) -> rusqlite::Result<Vec<NewMess
             text: r.get(2)?,
             date: r.get(3)?,
             has_attachment: r.get::<_, i64>(4)? != 0,
+            own: false,
         })
     })?;
     rows.collect()
 }
 
+/// Messages the user sent to themselves after `date`, with their guids: in
+/// chats where every address is one of `handles`.
+pub fn own_notes_since(c: &Connection, date: i64, handles: &[String]) -> rusqlite::Result<Vec<(String, NewMessage)>> {
+    let mut stmt = c.prepare(
+        "SELECT m.guid, m.chat_id, h.address, m.text, m.date,
+                EXISTS(SELECT 1 FROM attachment a WHERE a.message_id = m.id),
+                (SELECT GROUP_CONCAT(ph.address, ';') FROM chat_participant cp
+                   JOIN handle ph ON ph.id = cp.handle_id WHERE cp.chat_id = c.id)
+         FROM chat c JOIN message m ON m.chat_id = c.id AND m.date > ?1
+         LEFT JOIN handle h ON h.id = m.sender_handle_id
+         WHERE c.last_message_date > ?1 AND c.is_group = 0
+           AND m.is_from_me = 1 AND m.associated_guid IS NULL AND m.item_type = 0
+         ORDER BY m.date ASC, m.id ASC",
+    )?;
+    let mut rows = stmt.query(params![date])?;
+    let mut notes = Vec::new();
+    while let Some(r) = rows.next()? {
+        let people: Option<String> = r.get(6)?;
+        let mine = |a: &str| handles.iter().any(|h| h.eq_ignore_ascii_case(a));
+        if !people.is_some_and(|p| p.split(';').all(mine)) {
+            continue;
+        }
+        notes.push((
+            r.get(0)?,
+            NewMessage {
+                chat_id: r.get(1)?,
+                sender: r.get(2)?,
+                text: r.get(3)?,
+                date: r.get(4)?,
+                has_attachment: r.get::<_, i64>(5)? != 0,
+                own: true,
+            },
+        ));
+    }
+    Ok(notes)
+}
+
+fn set_hidden(c: &Connection, chat_id: i64, hidden: bool) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE chat SET hidden = ?1, pinned = CASE WHEN ?1 THEN NULL ELSE pinned END WHERE id = ?2",
+        params![hidden, chat_id],
+    )
+}
+
 pub fn query_chats(c: &Connection) -> rusqlite::Result<Vec<ChatSummary>> {
     let mut stmt = c.prepare(
-        "SELECT c.id, c.key, c.display_name, c.is_group, c.service, c.last_message_date,
+        "SELECT c.id, c.key, c.display_name, c.is_group,
+                -- How the newest message went, as on the phone; one that
+                -- never went out says nothing.
+                COALESCE((SELECT s.service FROM message s
+                            WHERE s.chat_id = c.id AND s.associated_guid IS NULL AND s.error IS NULL
+                            ORDER BY s.date DESC, s.id DESC LIMIT 1), c.service),
+                c.last_message_date,
                 COALESCE(GROUP_CONCAT(h.address, ';'), ''),
                 (SELECT COUNT(*) FROM message m
                    WHERE m.chat_id = c.id AND m.is_from_me = 0 AND m.read_sent = 0),
                 c.custom_name,
-                c.custom_avatar_path
+                c.custom_avatar_path,
+                lm.text, lm.is_from_me, lh.address,
+                EXISTS(SELECT 1 FROM attachment a WHERE a.message_id = lm.id), lm.id,
+                c.send_from,
+                c.pinned,
+                c.folder,
+                EXISTS(SELECT 1 FROM message m WHERE m.chat_id = c.id AND m.is_from_me = 1),
+                c.muted, c.hidden
          FROM chat c
+         LEFT JOIN message lm ON lm.id = (
+            SELECT m.id FROM message m
+            WHERE m.chat_id = c.id AND m.associated_guid IS NULL
+            ORDER BY m.date DESC, m.id DESC LIMIT 1)
+         LEFT JOIN handle lh ON lh.id = lm.sender_handle_id
          LEFT JOIN chat_participant cp ON cp.chat_id = c.id
          LEFT JOIN handle h            ON h.id = cp.handle_id
          GROUP BY c.id
-         ORDER BY (c.last_message_date IS NULL), c.last_message_date DESC",
+         ORDER BY (c.pinned IS NULL), c.pinned, (c.last_message_date IS NULL), c.last_message_date DESC",
     )?;
     let rows = stmt.query_map([], |r| {
         let parts: String = r.get(6)?;
@@ -935,9 +1182,31 @@ pub fn query_chats(c: &Connection) -> rusqlite::Result<Vec<ChatSummary>> {
             unread: r.get(7)?,
             custom_name: r.get(8)?,
             custom_avatar_path: r.get(9)?,
+            send_from: r.get(15)?,
+            pinned: r.get(16)?,
+            folder: r.get(17)?,
+            replied: r.get::<_, i64>(18)? != 0,
+            muted: r.get(19)?,
+            hidden: r.get(20)?,
+            last_message: match r.get::<_, Option<i64>>(14)? {
+                Some(_) => Some(LastMessage {
+                    text: r.get(10)?,
+                    is_from_me: r.get::<_, i64>(11)? != 0,
+                    sender: r.get(12)?,
+                    has_attachments: r.get::<_, i64>(13)? != 0,
+                }),
+                None => None,
+            },
         })
     })?;
-    rows.collect()
+    let (mine, default) = (my_handles(), send_from());
+    rows.map(|chat| {
+        let mut chat = chat?;
+        let choices = [chat.send_from.as_deref(), default.as_deref()];
+        use_sender(&mut chat.participants, chat.is_group, &mine, choices);
+        Ok(chat)
+    })
+    .collect()
 }
 
 /// Columns selected for a `StoredMessage`, in the order [`map_message_row`] expects.
@@ -984,8 +1253,9 @@ fn load_attachments(
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
         "SELECT a.id, a.message_id, a.mime_type, a.transfer_name, a.local_path, a.is_sticker,
-                 a.is_live_photo, a.pairing_id, a.width, a.height
-         FROM attachment a WHERE a.message_id IN ({placeholders})
+                 a.is_live_photo, a.pairing_id, a.width, a.height,
+                 a.guid, a.cloud_record, a.total_bytes, t.srt
+         FROM attachment a LEFT JOIN transcript t ON t.guid = a.guid WHERE a.message_id IN ({placeholders})
          ORDER BY a.part_index ASC, a.id ASC"
     );
     let mut astmt = c.prepare(&sql)?;
@@ -1002,6 +1272,10 @@ fn load_attachments(
                 pairing_id: r.get(7)?,
                 width: r.get(8)?,
                 height: r.get(9)?,
+                guid: r.get(10)?,
+                cloud_record: r.get(11)?,
+                total_bytes: r.get(12)?,
+                transcript: r.get::<_, Option<String>>(13)?.map(|s| Segment::from_srt(&s)),
             },
         ))
     })?;
@@ -1151,7 +1425,7 @@ pub fn query_messages_from(
 pub fn query_tapbacks_for_chat(c: &Connection, chat_id: i64) -> rusqlite::Result<Vec<Tapback>> {
     let mut stmt = c.prepare(
         "SELECT m.guid, h.address, m.is_from_me, m.date,
-                m.associated_guid, m.associated_type, m.reply_part
+                m.associated_guid, m.associated_type, m.reply_part, m.reaction_detail
          FROM message m
          LEFT JOIN handle h ON h.id = m.sender_handle_id
          WHERE m.chat_id = ?1 AND m.associated_guid IS NOT NULL
@@ -1167,6 +1441,7 @@ pub fn query_tapbacks_for_chat(c: &Connection, chat_id: i64) -> rusqlite::Result
             associated_guid: r.get(4)?,
             associated_type: r.get(5)?,
             associated_part: r.get(6)?,
+            detail: r.get(7)?,
         })
     })?;
     rows.collect()
@@ -1324,6 +1599,12 @@ impl Store {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = tokio_rusqlite::Connection::open(path.as_ref().to_owned()).await?;
         conn.call(|c| {
+            // Write-ahead logging: a commit no longer waits for the disk,
+            // which a first sync does tens of thousands of times. A crash
+            // can't corrupt the file; a power cut may lose the last seconds,
+            // which the next sync fetches again.
+            c.pragma_update(None, "journal_mode", "WAL")?;
+            c.pragma_update(None, "synchronous", "NORMAL")?;
             migrate(c)?;
             // Clear any unread that a later sent message already implies we read,
             // in case those events were missed while this device was offline.
@@ -1405,6 +1686,17 @@ impl Store {
         Ok(())
     }
 
+    /// Tell the store which addresses are ours, and merge chats that differ
+    /// only in those. Call before showing or syncing anything.
+    pub async fn set_my_handles(&self, handles: &[String]) -> Result<usize> {
+        set_my_handles(handles);
+        let mine = my_handles();
+        if mine.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.conn.call(move |c| Ok(unify_chats(c, &mine)?)).await?)
+    }
+
     pub async fn chats(&self) -> Result<Vec<ChatSummary>> {
         Ok(self.conn.call(|c| Ok(query_chats(c)?)).await?)
     }
@@ -1418,6 +1710,79 @@ impl Store {
                     "UPDATE chat SET custom_name = ?1 WHERE id = ?2",
                     params![name, chat_id],
                 )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Pin a chat after the ones already pinned, or unpin it.
+    pub async fn set_chat_pinned(&self, chat_id: i64, pin: bool) -> Result<()> {
+        self.conn
+            .call(move |c| {
+                c.execute(
+                    "UPDATE chat SET pinned = CASE WHEN ?1
+                        THEN COALESCE(pinned, (SELECT COALESCE(MAX(pinned), 0) + 1 FROM chat)) END
+                     WHERE id = ?2",
+                    params![pin, chat_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Put a chat in the list of the user's choice: "inbox" or "spam".
+    pub async fn set_chat_folder(&self, chat_id: i64, folder: &'static str) -> Result<()> {
+        self.conn
+            .call(move |c| {
+                c.execute("UPDATE chat SET folder = ?1 WHERE id = ?2", params![folder, chat_id])?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_chat_muted(&self, chat_id: i64, muted: bool) -> Result<()> {
+        self.conn
+            .call(move |c| {
+                c.execute("UPDATE chat SET muted = ?1 WHERE id = ?2", params![muted, chat_id])?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Hide a chat behind the passcode, or put it back. Hidden, it loses its pin.
+    pub async fn set_chat_hidden(&self, chat_id: i64, hidden: bool) -> Result<()> {
+        self.conn.call(move |c| Ok(set_hidden(c, chat_id, hidden)?)).await?;
+        Ok(())
+    }
+
+    /// Put the pinned chats in this order.
+    pub async fn set_pin_order(&self, ids: Vec<i64>) -> Result<()> {
+        self.conn
+            .call(move |c| {
+                let tx = c.transaction()?;
+                for (place, id) in ids.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE chat SET pinned = ?1 WHERE id = ?2 AND pinned IS NOT NULL",
+                        params![place as i64 + 1, id],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Always send from `address` in the chat known as `key`; `None` goes back
+    /// to the general choice.
+    pub async fn set_chat_sender(&self, key: String, address: Option<String>) -> Result<()> {
+        self.conn
+            .call(move |c| {
+                c.execute("UPDATE chat SET send_from = ?1 WHERE key = ?2", params![address, key])?;
                 Ok(())
             })
             .await?;
@@ -1446,6 +1811,10 @@ impl Store {
         Ok(self.conn.call(move |c| Ok(incoming_since(c, date)?)).await?)
     }
 
+    pub async fn own_notes_since(&self, date: i64, handles: Vec<String>) -> Result<Vec<(String, NewMessage)>> {
+        Ok(self.conn.call(move |c| Ok(own_notes_since(c, date, &handles)?)).await?)
+    }
+
     /// One page of a chat's messages (ascending). `before` is the `(date, id)`
     /// cursor of the oldest message already shown; `None` fetches the newest page.
     pub async fn messages_page(
@@ -1470,6 +1839,40 @@ impl Store {
         Ok(self
             .conn
             .call(move |c| Ok(query_messages_from(c, chat_id, since)?))
+            .await?)
+    }
+
+    /// Keep what is said in an attachment.
+    pub async fn set_transcript(&self, guid: String, said: Vec<Segment>) -> Result<()> {
+        Ok(self.conn.call(move |c| Ok(set_transcript(c, &guid, &said)?)).await?)
+    }
+
+    /// How much exporting these chats comes to.
+    pub async fn export_size(&self, ids: Vec<i64>) -> Result<ExportSize> {
+        Ok(self
+            .conn
+            .call(move |c| {
+                let mut size = ExportSize::default();
+                let mut messages =
+                    c.prepare("SELECT COUNT(*) FROM message WHERE chat_id = ?1 AND associated_guid IS NULL")?;
+                let mut files = c.prepare(
+                    "SELECT COALESCE(a.total_bytes, 0), a.local_path IS NULL AND a.cloud_record IS NOT NULL
+                     FROM message m JOIN attachment a ON a.message_id = m.id
+                     WHERE m.chat_id = ?1 AND m.associated_guid IS NULL",
+                )?;
+                for id in ids {
+                    size.messages += messages.query_row([id], |r| r.get::<_, i64>(0))?;
+                    let mut rows = files.query([id])?;
+                    while let Some(r) = rows.next()? {
+                        let (bytes, cloud): (i64, bool) = (r.get(0)?, r.get(1)?);
+                        size.files += 1;
+                        size.bytes += bytes;
+                        size.in_cloud += cloud as i64;
+                        size.cloud_bytes += if cloud { bytes } else { 0 };
+                    }
+                }
+                Ok(size)
+            })
             .await?)
     }
 
@@ -1974,6 +2377,7 @@ mod tests {
                 associated_guid: "M-A".into(),
                 associated_part: None,
                 associated_type: 2000,
+                detail: None,
             }),
         )
         .unwrap();
@@ -2043,6 +2447,7 @@ mod tests {
                 associated_guid: "M-S".into(),
                 associated_part: None,
                 associated_type: 2000,
+                detail: None,
             }),
         )
         .unwrap();
@@ -2157,6 +2562,17 @@ mod tests {
         insert_message(&c, &texted("hi", other, &[other], "Hi, who is this?")).unwrap();
         insert_message(&c, &texted("offer2", other, &[other], FUNDING_OFFER)).unwrap();
         insert_message(&c, &texted("contact", friend_addr, &[friend_addr], FUNDING_OFFER)).unwrap();
+        // Back to how a version 11 database looks.
+        c.execute_batch(
+            "DROP TRIGGER message_fts_insert; DROP TRIGGER message_fts_delete;
+             DROP TRIGGER message_fts_update; DROP TABLE message_fts; DROP TABLE cloud_attachment;
+             DROP INDEX idx_attachment_guid; ALTER TABLE attachment DROP COLUMN cloud_record;
+             ALTER TABLE message DROP COLUMN reaction_detail; ALTER TABLE chat DROP COLUMN send_from;
+             ALTER TABLE chat DROP COLUMN pinned; ALTER TABLE chat DROP COLUMN folder;
+             ALTER TABLE chat DROP COLUMN muted; ALTER TABLE chat DROP COLUMN hidden;",
+        )
+        .unwrap();
+        c.execute_batch("DROP TRIGGER transcript_gone; DROP TABLE transcript; DROP TABLE transcript_fts;").unwrap();
         c.pragma_update(None, "user_version", 11).unwrap();
 
         migrate(&c).unwrap();
@@ -2279,6 +2695,90 @@ mod tests {
         assert_eq!(chats[0].unread, 1);
     }
 
+    /// What arrives live has no guid of its own; a transcript needs one.
+    #[test]
+    fn every_attachment_can_have_a_transcript() {
+        let mut c = db();
+        let mut video = msg("V1", 1000);
+        let file = AttachmentRecord { mime: Some("video/quicktime".into()), local_path: Some("/x/a.mov".into()), ..Default::default() };
+        video.attachments = vec![file.clone(), file];
+        apply_blocking(&mut c, Ingest::Message(video)).unwrap();
+        let guids = |c: &Connection| -> Vec<String> {
+            let chat = query_chats(c).unwrap()[0].id;
+            query_messages(c, chat).unwrap()[0].attachments.iter().filter_map(|a| a.guid.clone()).collect()
+        };
+        let named = guids(&c);
+        assert!(named.len() == 2 && named[0] != named[1], "{named:?}");
+        // One stored before that.
+        c.execute("UPDATE attachment SET guid = NULL", []).unwrap();
+        c.execute_batch("ALTER TABLE chat DROP COLUMN muted; ALTER TABLE chat DROP COLUMN hidden;").unwrap();
+        c.pragma_update(None, "user_version", 18).unwrap();
+        migrate(&c).unwrap();
+        let named = guids(&c);
+        assert!(named.len() == 2 && named[0] != named[1], "{named:?}");
+        set_transcript(&mut c, &named[0], &[Segment { from_ms: 0, to_ms: 900, text: "Hello".into() }]).unwrap();
+        let chat = query_chats(&c).unwrap()[0].id;
+        assert!(query_messages(&c, chat).unwrap()[0].attachments[0].transcript.is_some());
+    }
+
+    #[test]
+    fn hiding_a_chat_takes_its_pin_and_lasts() {
+        let mut c = db();
+        apply_blocking(&mut c, Ingest::Message(msg("H1", 1000))).unwrap();
+        let chat = |c: &Connection| query_chats(c).unwrap().remove(0);
+        let id = chat(&c).id;
+        assert_eq!((chat(&c).hidden, chat(&c).muted), (false, false));
+        c.execute("UPDATE chat SET pinned = 1, muted = 1", []).unwrap();
+        set_hidden(&c, id, true).unwrap();
+        assert_eq!((chat(&c).hidden, chat(&c).muted, chat(&c).pinned), (true, true, None));
+        // A new message doesn't bring it back.
+        apply_blocking(&mut c, Ingest::Message(msg("H2", 2000))).unwrap();
+        assert!(chat(&c).hidden);
+        set_hidden(&c, id, false).unwrap();
+        assert_eq!((chat(&c).hidden, chat(&c).pinned), (false, None));
+    }
+
+    #[test]
+    fn a_chat_goes_by_its_newest_message() {
+        let mut c = db();
+        let mut text = msg("T1", 1000);
+        text.service = Some("SMS".into());
+        apply_blocking(&mut c, Ingest::Message(text)).unwrap();
+        let chat = |c: &Connection| query_chats(c).unwrap().remove(0);
+        assert_eq!((chat(&c).service.as_deref(), chat(&c).replied), (Some("SMS"), false));
+        let mut mine = sent("M1", 1100);
+        mine.service = Some("iMessage".into());
+        mine.chat = msg("T1", 1000).chat;
+        apply_blocking(&mut c, Ingest::Message(mine)).unwrap();
+        assert_eq!((chat(&c).service.as_deref(), chat(&c).replied), (Some("iMessage"), true));
+        // It never went out: back to texts.
+        let failed = Ingest::SendFailed { guid: "M1".into(), category: SendErrorCategory::Other };
+        apply_blocking(&mut c, failed).unwrap();
+        assert_eq!(chat(&c).service.as_deref(), Some("SMS"));
+        c.execute("UPDATE chat SET folder = 'spam'", []).unwrap();
+        assert_eq!(chat(&c).folder.as_deref(), Some("spam"));
+    }
+
+    #[test]
+    fn notes_to_self_are_told_from_messages_to_others() {
+        let mut c = db();
+        let mut handles = vec!["tel:+15550000009".to_string(), "mailto:Me@example.com".to_string()];
+        apply_blocking(&mut c, Ingest::Message(sent("S1", 1100))).unwrap();
+        for (guid, date, text) in [("N1", 1000, "old"), ("N2", 1300, "buy milk")] {
+            let mut note = sent(guid, date);
+            note.sender = Some(handles[0].clone());
+            note.text = Some(text.into());
+            note.chat = ChatRef { participants: vec![handles[0].clone(), "mailto:me@example.com".into()], ..Default::default() };
+            apply_blocking(&mut c, Ingest::Message(note)).unwrap();
+        }
+        let notes = own_notes_since(&c, 1050, &handles).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!((notes[0].0.as_str(), notes[0].1.text.as_deref(), notes[0].1.own), ("N2", Some("buy milk"), true));
+        // An address that isn't ours: not a note to self.
+        handles.pop();
+        assert!(own_notes_since(&c, 1050, &handles).unwrap().is_empty());
+    }
+
     #[test]
     fn incoming_since_returns_only_newer_inbound() {
         let mut c = db();
@@ -2357,6 +2857,50 @@ mod tests {
             ..Default::default()
         };
         assert!(g.is_group());
+    }
+
+    fn react(guid: &str, target: &str, code: i64, detail: Option<&str>, date: i64) -> Tapback {
+        Tapback {
+            guid: guid.into(),
+            chat: chat_1to1(),
+            sender: chat_1to1().participants.first().cloned(),
+            is_from_me: false,
+            date,
+            associated_guid: target.into(),
+            associated_part: Some("0".into()),
+            associated_type: code,
+            detail: detail.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_reaction_never_starts_the_unread_run() {
+        let mut c = db();
+        apply_blocking(&mut c, Ingest::Tapback(react("R", "OLD", 2000, None, 50))).unwrap();
+        apply_blocking(&mut c, Ingest::Message(msg("U1", 100))).unwrap();
+        let chat_id = query_chats(&c).unwrap()[0].id;
+        assert_eq!(first_unread_incoming(&c, chat_id).unwrap().unwrap().0, "U1");
+    }
+
+    /// Emoji and sticker reactions: the emoji is kept, a message an earlier
+    /// version stored for one is turned into it, and a sticker's file fills in.
+    #[test]
+    fn emoji_and_sticker_reactions() {
+        let mut c = db();
+        apply_blocking(&mut c, Ingest::Message(msg("M", 100))).unwrap();
+        apply_blocking(&mut c, Ingest::Message(msg("E", 110))).unwrap();
+        apply_blocking(&mut c, Ingest::Tapback(react("E", "M", 2006, Some("🎉"), 110))).unwrap();
+        apply_blocking(&mut c, Ingest::Tapback(react("S", "M", 1000, Some("icloud:a"), 120))).unwrap();
+        apply_blocking(&mut c, Ingest::Tapback(react("S", "M", 1000, Some("/s.png"), 120))).unwrap();
+        // The next iCloud sync names it the old way; the file stays.
+        apply_blocking(&mut c, Ingest::Tapback(react("S", "M", 1000, Some("icloud:a"), 120))).unwrap();
+        let chat_id = query_chats(&c).unwrap()[0].id;
+        let rows = query_tapbacks_for_chat(&c, chat_id).unwrap();
+        assert_eq!(rows.len(), 2);
+        let chips = group_tapbacks_by_target(live_tapbacks(&rows)).remove("M").unwrap();
+        let shown: Vec<_> = chips.iter().map(|r| (r.reaction_index, r.detail.as_deref())).collect();
+        assert_eq!(shown, [(6, Some("🎉")), (7, Some("/s.png"))]);
+        assert_eq!(my_reaction(&rows, "M"), None);
     }
 
     #[test]
@@ -2448,6 +2992,7 @@ mod tests {
                 associated_guid: "T1".into(),
                 associated_part: Some("0".into()),
                 associated_type: 2000, // Heart, add
+                detail: None,
             }),
         )
         .unwrap();
@@ -2755,6 +3300,7 @@ mod tests {
                 associated_guid: target.into(),
                 associated_part: part.map(String::from),
                 associated_type: kind,
+                detail: None,
             }
         };
 
@@ -2824,18 +3370,17 @@ mod tests {
             "two senders, same target and reaction -> two live entries"
         );
 
-        // 6. Same sender adding two different reactions on the same target
-        //    -> two live entries (different indices don't merge).
+        // 6. Same sender reacting again differently -> the new one replaces
+        //    the first, and taking back the first no longer matters.
         let add_thumb_a = mk("RA2", "T1", Some("0"), sender_a.clone(), false, 1300, 2002);
         let live = live_tapbacks(&[add_heart_a.clone(), add_thumb_a.clone()]);
         assert_eq!(
             fingerprint(&live),
-            BTreeSet::from([
-                ("T1".to_string(), Some("0".to_string()), sender_a.clone(), false, 0u8),
-                ("T1".to_string(), Some("0".to_string()), sender_a.clone(), false, 2u8),
-            ]),
-            "different reaction indices don't merge"
+            BTreeSet::from([("T1".to_string(), Some("0".to_string()), sender_a.clone(), false, 2u8)]),
+            "a new reaction replaces the last"
         );
+        let live = live_tapbacks(&[add_heart_a.clone(), add_thumb_a.clone(), rem_heart_a.clone()]);
+        assert_eq!(live.len(), 1, "removing the replaced reaction leaves the new one");
 
         // 7. Different targets are not merged.
         let add_heart_t2 = mk("RA-T2", "T2", Some("0"), sender_a.clone(), false, 1400, 2000);
@@ -2915,6 +3460,7 @@ mod tests {
                 associated_guid: target.into(),
                 associated_part: part.map(String::from),
                 associated_type: kind,
+                detail: None,
             }
         };
 
@@ -2959,9 +3505,9 @@ mod tests {
         assert_eq!(v[0].count, 2);
         assert!(!v[0].my_reacted);
 
-        // 4. One target, one sender, two different reactions -> two entries
+        // 4. One target, two senders, two different reactions -> two entries
         //    with count: 1 each, distinct reaction_index.
-        let a_thumb_t1 = mk("R3", "T1", Some("0"), sender_a.clone(), false, 1200, 2002);
+        let a_thumb_t1 = mk("R3", "T1", Some("0"), sender_b.clone(), false, 1200, 2002);
         let out = group_tapbacks_by_target(live_tapbacks(&[a_heart_t1.clone(), a_thumb_t1.clone()]));
         let v = &out["T1"];
         assert_eq!(v.len(), 2, "two different reaction types -> two inner entries");
@@ -3036,6 +3582,7 @@ mod tests {
                 associated_guid: "T1".into(),
                 associated_part: Some("0".into()),
                 associated_type: 2000,
+                detail: None,
             }),
         )
         .unwrap();
@@ -3050,6 +3597,7 @@ mod tests {
                 associated_guid: "T1".into(),
                 associated_part: Some("0".into()),
                 associated_type: 2002,
+                detail: None,
             }),
         )
         .unwrap();
@@ -3104,6 +3652,35 @@ mod tests {
         let msgs = query_messages(&c, chat_id).unwrap();
         let base = msgs.iter().find(|m| m.guid == "BASE").unwrap();
         assert_eq!(base.send_error, None);
+    }
+
+    // --- pinned chats (v16) ---
+
+    #[tokio::test]
+    async fn pinned_chats_come_first_in_their_own_order() {
+        let store = Store::open_in_memory().await.unwrap();
+        for (n, who) in ["tel:+15550000001", "tel:+15550000002", "tel:+15550000003"].into_iter().enumerate() {
+            let mut m = msg(&format!("PIN-{n}"), 1000 + n as i64);
+            m.sender = Some(who.into());
+            m.chat.participants = vec![who.into(), "mailto:me@icloud.com".into()];
+            store.apply(Ingest::Message(m)).await.unwrap();
+        }
+        let ids = |chats: Vec<ChatSummary>| chats.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let newest_first = ids(store.chats().await.unwrap());
+        let [a, b, c] = newest_first[..] else { panic!("expected three chats") };
+
+        store.set_chat_pinned(c, true).await.unwrap();
+        store.set_chat_pinned(b, true).await.unwrap();
+        store.set_chat_pinned(c, true).await.unwrap(); // already pinned: stays put
+        assert_eq!(ids(store.chats().await.unwrap()), [c, b, a]);
+
+        store.set_pin_order(vec![b, c, a]).await.unwrap();
+        let chats = store.chats().await.unwrap();
+        assert!(chats[2].pinned.is_none(), "ordering must not pin a chat");
+        assert_eq!(ids(chats), [b, c, a]);
+
+        store.set_chat_pinned(b, false).await.unwrap();
+        assert_eq!(ids(store.chats().await.unwrap()), [c, a, b]);
     }
 
     // --- custom chat avatar photo (v5) ---
@@ -3263,7 +3840,7 @@ mod tests {
         let v: i64 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 12, "user_version must be 12 after migration from a v4 base");
+        assert_eq!(v, 20, "user_version must be 20 after migration from a v4 base");
     }
 
     #[test]
@@ -3876,12 +4453,12 @@ mod tests {
     }
 
     #[test]
-    fn migration_bumps_user_version_to_12() {
+    fn migration_bumps_user_version_to_13() {
         let c = db();
         let v: i64 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 12, "migration must bump user_version to 12");
+        assert_eq!(v, 20, "migration must bump user_version to 20");
         let cloud_record_table: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cloud_record'",
@@ -4124,5 +4701,94 @@ mod tests {
             2,
             "chat B's messages still intact after empty delete"
         );
+    }
+
+    fn chat_of(people: &[&str]) -> ChatRef {
+        ChatRef { participants: people.iter().map(|p| p.to_string()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_sender_can_be_chosen() {
+        let mine = ["mailto:me@x".to_string(), "tel:+1000".to_string()];
+        let sent_from = |people: &[&str], group: bool, choices: [Option<&str>; 2]| {
+            let mut p: Vec<String> = people.iter().map(|s| s.to_string()).collect();
+            use_sender(&mut p, group, &mine, choices);
+            p.sort();
+            p.join(" ")
+        };
+        let chat = ["mailto:Me@x", "tel:+1555"];
+        // Automatic keeps the address the chat uses.
+        assert_eq!(sent_from(&chat, false, [None, None]), "mailto:Me@x tel:+1555");
+        // A choice replaces it, and the chat's own goes first.
+        assert_eq!(sent_from(&chat, false, [None, Some("tel:+1000")]), "tel:+1000 tel:+1555");
+        assert_eq!(sent_from(&chat, false, [Some("mailto:me@x"), Some("tel:+1000")]), "mailto:me@x tel:+1555");
+        // One that's gone from the account is ignored.
+        assert_eq!(sent_from(&chat, false, [Some("tel:+1999"), None]), "mailto:Me@x tel:+1555");
+        // Never two of ours, and never none.
+        assert_eq!(sent_from(&["mailto:me@x", "tel:+1000", "tel:+1555"], false, [None, None]), "mailto:me@x tel:+1555");
+        assert_eq!(sent_from(&["tel:+1555"], false, [None, None]), "tel:+1000 tel:+1555");
+        // Groups keep theirs.
+        assert_eq!(sent_from(&["mailto:me@x", "tel:+1555", "tel:+1666"], true, [None, Some("tel:+1000")]), "mailto:me@x tel:+1555 tel:+1666");
+        assert_eq!(sender_for_new_chat(&mine, None).as_deref(), Some("tel:+1000"));
+        assert_eq!(sender_for_new_chat(&mine, Some("mailto:ME@x")).as_deref(), Some("mailto:me@x"));
+    }
+
+    #[test]
+    fn our_addresses_count_as_one_member() {
+        let mine = ["mailto:me@x".to_string(), "tel:+1000".to_string()];
+        let by_mail = chat_of(&["mailto:me@x", "tel:+1555"]);
+        let by_both = chat_of(&["mailto:Me@x", "tel:+1000", "tel:+1555"]);
+        let by_none = chat_of(&["tel:+1555"]);
+        for c in [&by_mail, &by_both, &by_none] {
+            assert_eq!(c.key_for(&mine), "mailto:me@x;tel:+1555");
+            assert!(!c.is_group_for(&mine));
+        }
+        assert!(chat_of(&["tel:+1000", "tel:+1555", "tel:+1666"]).is_group_for(&mine));
+        // Known only by id, whoever has been seen writing in it.
+        let rcs = chat_of(&["tel:+1000", "tel:+1555", "unknown-group:AB"]);
+        assert_eq!(rcs.key_for(&mine), "unknown-group:ab");
+        assert!(rcs.is_group_for(&mine));
+        assert_eq!(chat_of(&["unknown-iMessage"]).key_for(&mine), "unknown-imessage");
+    }
+
+    /// What earlier versions stored is merged, keeping every message, the
+    /// newest date and the address used last.
+    #[test]
+    fn split_chats_are_merged() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&c).unwrap();
+        let mine = ["mailto:me@x".to_string(), "tel:+1000".to_string()];
+        let store = |c: &Connection, guid: &str, people: &[&str], date: i64| {
+            // No addresses of ours: exactly how the earlier versions did it.
+            let id = upsert_chat_as(c, &chat_of(people), date, &[]).unwrap();
+            c.execute(
+                "INSERT INTO message(guid, chat_id, date, text) VALUES (?1, ?2, ?3, 'hi')",
+                params![guid, id, date],
+            )
+            .unwrap();
+            bump_chat_date(c, id, date).unwrap();
+        };
+        store(&c, "a", &["mailto:me@x", "tel:+1555"], 1000);
+        store(&c, "b", &["mailto:me@x", "tel:+1000", "tel:+1555"], 2000);
+        store(&c, "c", &["tel:+1000", "tel:+1555"], 3000);
+        store(&c, "g", &["tel:+1000", "tel:+1555", "tel:+1666"], 1500);
+        assert_eq!(query_chats(&c).unwrap().len(), 4);
+
+        assert_eq!(unify_chats(&mut c, &mine).unwrap(), 2);
+        let chats = query_chats(&c).unwrap();
+        assert_eq!(chats.len(), 2);
+        assert_eq!((chats[0].is_group, chats[0].last_message_date), (false, Some(3000)));
+        assert!(chats[0].participants.contains(&"tel:+1000".to_string()));
+        assert!(chats[1].is_group, "a real group stays one");
+        let kept: i64 = c
+            .query_row("SELECT COUNT(*) FROM message WHERE chat_id = ?1", params![chats[0].id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 3);
+        assert_eq!(unify_chats(&mut c, &mine).unwrap(), 0, "nothing left to do");
+
+        // A later message to another address of ours stays in the same chat.
+        let id = upsert_chat_as(&c, &chat_of(&["mailto:me@x", "tel:+1555"]), 4000, &mine).unwrap();
+        assert_eq!(id, chats[0].id);
+        assert_eq!(query_chats(&c).unwrap()[0].participants.len(), 2);
     }
 }

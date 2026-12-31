@@ -113,6 +113,7 @@ mod tests {
             text: Some(text.to_string()),
             has_attachment: false,
             date: 0,
+            own: false,
         }
     }
 

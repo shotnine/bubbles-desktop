@@ -1,0 +1,84 @@
+name: Windows
+on:
+  push:
+    branches: [main, windows]
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: git perl zip make diffutils
+          pacboy: >-
+            gcc:p rust:p pkgconf:p cmake:p ninja:p nasm:p clang:p protobuf:p
+            gtk4:p libadwaita:p adwaita-icon-theme:p libheif:p ffmpeg:p
+            gstreamer:p gst-plugins-base:p gst-plugins-good:p gst-plugins-bad:p gst-libav:p
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target
+            cargo-home
+          key: windows-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-${{ hashFiles('Cargo.lock') }}-
+      - name: Build
+        run: |
+          export CARGO_HOME="$PWD/cargo-home"
+          cargo build --release
+      - name: Test
+        run: |
+          export CARGO_HOME="$PWD/cargo-home"
+          cargo test --release --bin bubbles
+      - name: Pack
+        run: bash tools/windows-bundle.sh
+      - name: Start it
+        if: always()
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $env:BUBBLES_DEMO = "1"
+          $env:BUBBLES_SCREENSHOT = "$PWD\screenshot.png"
+          $p = Start-Process -FilePath "$PWD\dist\Bubbles\bubbles.exe" -PassThru -RedirectStandardError err.txt -RedirectStandardOutput out.txt
+          Start-Sleep 25
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $i.Save("$PWD\desktop.png")
+          if ($p.HasExited) { "exit code $($p.ExitCode)" } else { "still running"; Stop-Process $p }
+          Get-Content err.txt, out.txt | Select-Object -First 60
+          if (-not (Test-Path screenshot.png)) { throw "It showed nothing" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: "*.png"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bubbles-Windows
+          path: dist/Bubbles-Windows.zip
+          compression-level: 0
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME; if ($LASTEXITCODE) { gh release create $env:GITHUB_REF_NAME --verify-tag --title "Bubbles $env:GITHUB_REF_NAME" --generate-notes }
+          gh release upload $env:GITHUB_REF_NAME dist/Bubbles-Windows.zip --clobber

@@ -21,6 +21,8 @@ pub(super) fn host_caption(url: &str) -> String {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(after_scheme);
+    // "apple.com@evil.com" goes to evil.com.
+    let host_port = host_port.rsplit('@').next().unwrap_or(host_port);
     if host_port.is_empty() {
         url.to_string()
     } else {
@@ -115,6 +117,9 @@ fn link_preview_thumb(p: &MessageLinkPreview, width: i32, height: i32) -> gtk::W
             viewport.set_child(Some(&size));
             viewport.add_overlay(&pic);
             viewport.set_measure_overlay(&pic, false);
+            // The picture fills it, but it doesn't grow with the card.
+            viewport.set_vexpand(false);
+            viewport.set_valign(gtk::Align::Start);
             return viewport.upcast();
         }
     }
@@ -151,7 +156,14 @@ pub(super) fn link_preview_card(p: &MessageLinkPreview) -> gtk::Widget {
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)
         .build();
-    row.append(&link_preview_thumb(p, 224, 280));
+    // The picture keeps its shape, within limits; without one the card is small.
+    if p.image_path.is_some() {
+        let height = match p.image_width.zip(p.image_height) {
+            Some((w, h)) if w > 0 && h > 0 => (224 * h / w).clamp(100, 280) as i32,
+            _ => 280,
+        };
+        row.append(&link_preview_thumb(p, 224, height));
+    }
 
     let text_col = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -217,4 +229,71 @@ pub(super) fn link_preview_card(p: &MessageLinkPreview) -> gtk::Widget {
     }
 
     card.upcast()
+}
+
+thread_local! {
+    /// Messages whose link is being looked at.
+    static LOADING: RefCell<HashSet<String>> = RefCell::default();
+}
+
+/// Under a message whose link came without a preview: the button that gets one.
+/// Never by itself, because the site can tell that its link was opened.
+pub(super) fn load_button(guid: &str, text: &str, own: bool) -> Option<gtk::Widget> {
+    let url = first_url(text)?;
+    let loading = LOADING.with_borrow(|l| l.contains(guid));
+    let button = gtk::Button::builder()
+        .label(if loading { "Loading Preview…" } else { "Show Preview" })
+        .sensitive(!loading)
+        .halign(if own { gtk::Align::End } else { gtk::Align::Start })
+        .tooltip_text(format!("Gets the title and picture from {}. The site can see that its link was opened.", host_caption(url)))
+        .css_classes(["flat", "caption", "transcribe"])
+        .build();
+    button.set_action_name(Some("msg.link"));
+    button.set_action_target_value(Some(&(guid, url).to_variant()));
+    Some(button.upcast())
+}
+
+impl Ui {
+    #[cfg(not(feature = "rustpush"))]
+    pub(super) fn load_link(&self, _: &str, _: &str) {}
+
+    #[cfg(feature = "rustpush")]
+    pub(super) fn load_link(&self, guid: &str, url: &str) {
+        if !LOADING.with_borrow_mut(|l| l.insert(guid.to_string())) {
+            return;
+        }
+        self.redraw();
+        let (store, guid, url) = (self.store.clone(), guid.to_string(), url.to_string());
+        let (ui, key) = (self.clone(), guid.clone());
+        gtk_bridge::spawn(
+            async move {
+                let page = crate::link_fetch::fetch(&url, &crate::store::preview_image_dir()).await?;
+                let (image_path, size) = match page.picture {
+                    Some((path, w, h)) => (Some(path.to_string_lossy().into_owned()), Some((w.into(), h.into()))),
+                    None => (None, None),
+                };
+                store
+                    .apply(crate::store::Ingest::LinkPreview(MessageLinkPreview {
+                        message_guid: guid,
+                        part_idx: 0,
+                        url: Some(page.url),
+                        original_url: Some(url),
+                        title: Some(page.title),
+                        summary: page.summary,
+                        image_path,
+                        image_width: size.map(|s| s.0),
+                        image_height: size.map(|s| s.1),
+                        is_placeholder: false,
+                    }))
+                    .await
+            },
+            move |done: anyhow::Result<()>| {
+                LOADING.with_borrow_mut(|l| l.remove(&key));
+                ui.redraw();
+                if let Err(e) = done {
+                    ui.tell("No Preview", &format!("{e:#}"));
+                }
+            },
+        );
+    }
 }

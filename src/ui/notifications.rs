@@ -15,13 +15,23 @@ impl super::Ui {
         let store = self.store.clone();
         let ui = self.clone();
         let since = self.notify_watermark.get();
+        let handles = self.handles.clone();
         gtk_bridge::spawn(
-            async move { store.incoming_since(since).await },
+            async move {
+                let rows = store.incoming_since(since).await?;
+                Ok::<_, anyhow::Error>((rows, store.own_notes_since(since, handles).await?))
+            },
             move |res| {
-                let rows = match res {
-                    Ok(r) if !r.is_empty() => r,
-                    _ => return,
+                let (mut rows, notes) = match res {
+                    Ok(r) => r,
+                    Err(e) => return log::warn!("notify: cannot look for new messages: {e:#}"),
                 };
+                // Like the phone, tell of notes to oneself, but not of the
+                // ones written right here.
+                rows.extend(notes.into_iter().filter(|(guid, _)| !sent_here(guid)).map(|(_, m)| m));
+                if rows.is_empty() {
+                    return;
+                }
                 let mut max_date = ui.notify_watermark.get();
                 let mut order: Vec<i64> = Vec::new();
                 let mut per_chat: std::collections::HashMap<i64, (String, String, usize)> =
@@ -72,6 +82,7 @@ impl super::Ui {
                         ui.pending_notifications.borrow_mut().cancel(chat_id);
                         continue;
                     }
+                    let own = last_msg.own;
                     let summary = ui.chats.borrow().iter().find(|c| c.id == chat_id).cloned();
                     let (title, is_group) = match &summary {
                         Some(c) => (chat_title(c, &ui.handles, &ui.contacts.borrow()), c.is_group),
@@ -93,6 +104,9 @@ impl super::Ui {
                     {
                         pending::InsertResult::Fire(_) => {
                             log::info!("notify: chat {chat_id}: {count} new, showing now");
+                            if own {
+                                ui.notified_notes.borrow_mut().insert(chat_id);
+                            }
                             ui.show_chat_notification(chat_id, &title, &body);
                         }
                         pending::InsertResult::Schedule(at) => {
@@ -110,8 +124,13 @@ impl super::Ui {
                                     if let Some(entry) = entry {
                                         let store = ui2.store.clone();
                                         let cid = chat_id;
+                                        let own = entry.last_message.own;
                                         gtk_bridge::spawn(
                                             async move {
+                                                if own {
+                                                    // Never counts as unread.
+                                                    return Ok(Some(Default::default()));
+                                                }
                                                 store.latest_unread_incoming(cid).await
                                             },
                                             move |result| {
@@ -160,6 +179,9 @@ impl super::Ui {
                                                     } else {
                                                         preview
                                                     };
+                                                    if own {
+                                                        ui2.notified_notes.borrow_mut().insert(cid);
+                                                    }
                                                     ui2.show_chat_notification(
                                                         cid, &title, &body,
                                                     );
@@ -193,15 +215,32 @@ impl super::Ui {
             log::warn!("notify: chat {chat_id}: not shown: no application to send it from");
             return;
         };
+        let folder = self.folder_of_chat(chat_id);
+        if folder == crate::filter::Folder::Spam {
+            return log::info!("notify: chat {chat_id}: not shown: it is in Spam");
+        }
+        if self.chats.borrow().iter().any(|c| c.id == chat_id && c.muted) {
+            return log::info!("notify: chat {chat_id}: not shown: it is muted");
+        }
+        let hidden = folder == crate::filter::Folder::Hidden;
+        if hidden && !hidden::notifies() {
+            return log::info!("notify: chat {chat_id}: not shown: it is hidden");
+        }
+        // Before the chats are read, any of them could be a hidden one.
+        let (title, body) = if hidden || !self.notify_swept.get() { ("New Message", "") } else { (title, body) };
+        let code = crate::filter::code_in(body);
         let n = gtk::gio::Notification::new(title);
         if !body.is_empty() {
             n.set_body(Some(body));
         }
         n.set_default_action_and_target_value("app.open-chat", Some(&chat_id.to_variant()));
-        app.send_notification(Some(&format!("chat-{chat_id}")), &n);
+        desktop_notify::show(chat_id, title, body, code, move || {
+            app.send_notification(Some(&format!("chat-{chat_id}")), &n);
+        });
         log::info!("notify: chat {chat_id}: sent to the desktop");
         self.notified_chats.borrow_mut().insert(chat_id);
         crate::tray::set_unread(true);
+        crate::tray::hop();
     }
 
     /// Withdraws the chat's notification. Logs who withdrew it (the caller's
@@ -211,6 +250,8 @@ impl super::Ui {
         if let Some(app) = gtk::gio::Application::default() {
             app.withdraw_notification(&format!("chat-{chat_id}"));
         }
+        desktop_notify::withdraw(chat_id);
+        self.notified_notes.borrow_mut().remove(&chat_id);
         if self.notified_chats.borrow_mut().remove(&chat_id) {
             let at = std::panic::Location::caller();
             log::info!(
@@ -225,6 +266,9 @@ impl super::Ui {
     /// Open the chat a clicked notification targets, raising the window first.
     pub(super) fn activate_chat(&self, chat_id: i64) {
         if let Some(win) = self.window.borrow().as_ref() {
+            if let Some(token) = desktop_notify::take_token() {
+                win.set_startup_id(&token);
+            }
             win.present();
         }
         let summary = self.chats.borrow().iter().find(|c| c.id == chat_id).cloned();

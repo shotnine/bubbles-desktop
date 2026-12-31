@@ -10,7 +10,7 @@
 # Re-run if you switch between debug/release (the Exec path changes).
 set -euo pipefail
 
-APP_ID=io.github.chrispouliot.Bubbles
+APP_ID=io.github.shotnine.Bubbles
 PROJECT="$(cd "$(dirname "$0")/.." && pwd)"
 
 PROFILE=debug

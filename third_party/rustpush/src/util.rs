@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
 use base64::engine::general_purpose;
-use deku::{DekuContainerRead, DekuContainerWrite, DekuRead, DekuUpdate, DekuWrite};
+use deku::prelude::*;
 use hkdf::hmac::Hmac;
 use keystore::KeystorePublicKey;
 use libflate::gzip::{HeaderBuilder, EncodeOptions, Encoder, Decoder};
@@ -43,6 +43,7 @@ use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, 
 use tokio::task::JoinHandle;
 use tokio::time::error::Elapsed;
 use tokio_rustls::client;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 use std::io::{Write, Read};
 use std::fmt::{Debug, Display, Write as FmtWrite};
@@ -218,27 +219,42 @@ fn build_proxy() -> Client {
         .build().unwrap()
 }
 
-
-pub static REQWEST: LazyLock<Client> = LazyLock::new(|| {
+pub static REQWEST_NO_TIMEOUT: LazyLock<Client> = LazyLock::new(|| {
     // return build_proxy();
-    let certificates = vec![
-        Certificate::from_pem(include_bytes!("../certs/root/profileidentity.ess.apple.com.cert")).unwrap(),
-        Certificate::from_pem(include_bytes!("../certs/root/init.ess.apple.com.cert")).unwrap(),
-    ];
     let mut headers = HeaderMap::new();
     headers.insert("Accept-Language", HeaderValue::from_static("en-US,en;q=0.9"));
 
 
-    let mut builder = reqwest::Client::builder()
+    reqwest::Client::builder()
         .use_rustls_tls()
         .default_headers(headers.clone())
-        .http1_title_case_headers();
+        .http1_title_case_headers()
+        .connect_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Duration::from_secs(30))
+        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleIncRootCertificate.cer")).unwrap())
+        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G2.cer")).unwrap())
+        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G3.cer")).unwrap())
+        .build().unwrap()
+});
 
-    for certificate in certificates.into_iter() {
-        builder = builder.add_root_certificate(certificate);
-    }
 
-    builder.build().unwrap()
+pub static REQWEST: LazyLock<Client> = LazyLock::new(|| {
+    // return build_proxy();
+    let mut headers = HeaderMap::new();
+    headers.insert("Accept-Language", HeaderValue::from_static("en-US,en;q=0.9"));
+
+
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .default_headers(headers.clone())
+        .http1_title_case_headers()
+        .connect_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Duration::from_secs(30))
+        .timeout(Duration::from_secs(180))
+        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleIncRootCertificate.cer")).unwrap())
+        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G2.cer")).unwrap())
+        .add_root_certificate(Certificate::from_der(include_bytes!("../certs/root/AppleRootCA-G3.cer")).unwrap())
+        .build().unwrap()
 });
 
 pub static CARRIER_REQWEST: LazyLock<Client> = LazyLock::new(|| {
@@ -445,7 +461,7 @@ where
 
 pub fn date_to_ms(date: Date) -> u64 {
     let time: SystemTime = date.into();
-    time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
+    time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 pub fn ms_to_date(ms: u64) -> Date {
@@ -467,7 +483,7 @@ where
     let s: Option<Date> = Deserialize::deserialize(d)?;
     Ok(s.map(|s| {
         let time: SystemTime = s.into();
-        time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
+        time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
     }))
 }
 
@@ -559,10 +575,27 @@ pub fn ungzip(bytes: &[u8]) -> Result<Vec<u8>, std::io::Error> {
     Ok(decoded_data)
 }
 
+pub fn inflate(bytes: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    use libflate::zlib::Decoder;
+    let mut decoder = Decoder::new(bytes)?;
+    let mut decoded_data = Vec::new();
+    decoder.read_to_end(&mut decoded_data)?;
+    Ok(decoded_data)
+}
+
+pub fn deflate(bytes: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    use libflate::zlib::Encoder;
+    let mut decoded_data = Vec::new();
+    let mut decoder = Encoder::new(Cursor::new(&mut decoded_data))?;
+    decoder.write_all(bytes)?;
+    decoder.finish().into_result()?;
+    Ok(decoded_data)
+}
+
 pub fn duration_since_epoch() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards")
+        .unwrap_or(Duration::ZERO)
 }
 
 pub fn decode_hex(s: &str) -> Result<Vec<u8>, ParseIntError> {
@@ -874,9 +907,9 @@ impl EntitlementAuthState {
 
 pub trait Resource: Send + Sync + Sized {
     // resolve when resource is done, on a timeout of RESOURCE_GENERATE_TIMEOUT (currently 5 minutes)
-    fn generate(self: &Arc<Self>) -> impl std::future::Future<Output = Result<JoinHandle<()>, PushError>> + Send;
+    fn generate(self: &Arc<Self>) -> impl std::future::Future<Output = Result<AbortOnDropHandle<()>, PushError>> + Send;
 
-    fn generate_unwind_safe(self: &Arc<Self>) -> impl std::future::Future<Output = Result<JoinHandle<()>, PushError>> + Send {
+    fn generate_unwind_safe(self: &Arc<Self>) -> impl std::future::Future<Output = Result<AbortOnDropHandle<()>, PushError>> + Send {
         async {
             std::panic::AssertUnwindSafe(self.generate())
                 .catch_unwind().await
@@ -949,7 +982,7 @@ pub enum ResourceState {
 }
 
 impl<T: Resource + 'static> ResourceManager<T> {
-    pub fn new<B: BackoffBuilder + 'static>(name: &'static str, resource: Arc<T>, backoff: B, generate_timeout: Duration, running_resource: Option<JoinHandle<()>>) -> Arc<ResourceManager<T>> {
+    pub fn new<B: BackoffBuilder + 'static>(name: &'static str, resource: Arc<T>, backoff: B, generate_timeout: Duration, running_resource: Option<AbortOnDropHandle<()>>) -> Arc<ResourceManager<T>> {
         let (retry_send, _) = broadcast::channel::<Result<(), ResourceFailure>>(9999);
         let (sig_send, mut sig_recv) = mpsc::channel(1);
         let (retry_now_send, mut retry_now_recv) = mpsc::channel(1);
@@ -968,7 +1001,7 @@ impl<T: Resource + 'static> ResourceManager<T> {
             resource_state: watch::channel(if running_resource.is_some() { ResourceState::Generated } else { ResourceState::Generating }).0,
         });
 
-        let mut current_resource = running_resource.unwrap_or_else(|| tokio::spawn(async {}));
+        let mut current_resource = running_resource.unwrap_or_else(|| AbortOnDropHandle::new(tokio::spawn(async {})));
 
         let resource_name = manager.name;
         let resource_state = manager.resource_state.clone();
@@ -1101,8 +1134,8 @@ impl<T: Resource + 'static> ResourceManager<T> {
             // this is a permanent failure
             return Err(ResourceFailure { retry_wait: None, error: error.clone() }.into())
         }
-        let elapsed = self.refreshed_at.lock().await.elapsed().unwrap();
-        if elapsed < MAX_RESOURCE_REGEN {
+        // fails if the clock went backwards since then; just refresh
+        if self.refreshed_at.lock().await.elapsed().is_ok_and(|elapsed| elapsed < MAX_RESOURCE_REGEN) {
             return Ok(())
         }
         let mut subscribe = self.request_retries.subscribe();
@@ -2672,6 +2705,17 @@ pub trait BinaryReadExt: Read {
         Ok(u32::from_be_bytes(buf))
     }
 
+    fn read_u64_be(&mut self) -> io::Result<u64> {
+        let mut buf = [0u8; 8];
+        self.read_exact(&mut buf)?;
+        Ok(u64::from_be_bytes(buf))
+    }
+
+    fn read_u16_vec_be(&mut self) -> io::Result<Vec<u16>> {
+        let count = self.read_u8_exact()? as usize;
+        (0..count).map(|_| self.read_u16_be()).collect()
+    }
+
     fn read_n(&mut self, n: usize) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; n];
         self.read_exact(&mut buf)?;
@@ -2680,3 +2724,92 @@ pub trait BinaryReadExt: Read {
 }
 
 impl<R: Read + ?Sized> BinaryReadExt for R {}
+
+/// The top-level fields of a protobuf message as `number:kind`, with sizes
+/// but without contents.
+pub fn proto_outline(mut bytes: &[u8]) -> String {
+    fn varint(bytes: &mut &[u8]) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (first, rest) = bytes.split_first()?;
+            *bytes = rest;
+            value |= u64::from(first & 0x7f) << shift;
+            if first & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut fields = Vec::new();
+    while !bytes.is_empty() {
+        let Some(tag) = varint(&mut bytes).filter(|t| *t >> 3 != 0) else { return "not protobuf".into() };
+        let number = tag >> 3;
+        let skip = match tag & 7 {
+            0 => {
+                if varint(&mut bytes).is_none() {
+                    return "not protobuf".into();
+                }
+                fields.push(format!("{number}:int"));
+                continue;
+            }
+            1 => 8,
+            5 => 4,
+            2 => match varint(&mut bytes) {
+                Some(len) => len as usize,
+                None => return "not protobuf".into(),
+            },
+            _ => return "not protobuf".into(),
+        };
+        if skip > bytes.len() {
+            return "not protobuf".into();
+        }
+        bytes = &bytes[skip..];
+        fields.push(format!("{number}:{skip}b"));
+    }
+    fields.join(" ")
+}
+
+/// What kind of data an unknown payload is: the keys and types of a property
+/// list, or the fields of a protobuf message. Never the values.
+pub fn payload_outline(bytes: &[u8]) -> String {
+    fn kind(value: &plist::Value, depth: usize) -> String {
+        use plist::Value;
+        match value {
+            Value::Dictionary(d) if depth < 4 => {
+                let inside: Vec<_> = d.iter().map(|(k, v)| {
+                    // Keys that aren't plain names could be somebody's address.
+                    let plain = k.len() < 64 && !k.chars().any(|c| "@:+- ".contains(c)) && k.chars().any(|c| c.is_ascii_alphabetic());
+                    format!("{}={}", if plain { k } else { "?" }, kind(v, depth + 1))
+                }).collect();
+                format!("{{{}}}", inside.join(", "))
+            }
+            Value::Array(a) => format!("[{} items: {}]", a.len(), a.first().map(|v| kind(v, depth + 1)).unwrap_or_default()),
+            Value::Data(d) => format!("data({})", d.len()),
+            Value::String(s) => format!("text({})", s.len()),
+            Value::Boolean(_) => "yes/no".into(),
+            Value::Integer(_) => "integer".into(),
+            Value::Real(_) => "number".into(),
+            _ => "other".into(),
+        }
+    }
+    match plist::from_bytes::<plist::Value>(bytes) {
+        Ok(value) => format!("plist {}", kind(&value, 0)),
+        Err(_) => format!("fields {}", proto_outline(bytes)),
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    #[test]
+    fn outlines_show_shape_not_content() {
+        assert_eq!(proto_outline(&[0x08, 0x96, 0x01, 0x12, 2, b'h', b'i']), "1:int 2:2b");
+        assert_eq!(proto_outline(&[0x12, 9, 1]), "not protobuf");
+        let mut inner = plist::Dictionary::new();
+        inner.insert("state".into(), plist::Value::String("secret".into()));
+        inner.insert("mailto:secret@example.com".into(), plist::Value::Boolean(true));
+        let text = payload_outline(&plist_to_bin(&plist::Value::Dictionary(inner)).unwrap());
+        assert_eq!(text, "plist {state=text(6), ?=yes/no}");
+    }
+}

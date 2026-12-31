@@ -128,8 +128,10 @@ pub fn decode_video_thumbnail_rgba(
 
     let caps = gst_video::VideoCapsBuilder::new()
         .format(gst_video::VideoFormat::Rgba)
-        .width(max_edge as i32)
-        .height(max_edge as i32)
+        // With square pixels the scaler has to keep the shape.
+        .width_range(1..=max_edge as i32)
+        .height_range(1..=max_edge as i32)
+        .pixel_aspect_ratio(gst::Fraction::new(1, 1))
         .build();
     capsfilter.set_property("caps", &caps);
 
@@ -430,6 +432,8 @@ mod tests {
             "one dimension must equal max_edge ({max_edge}), got {0}×{1}",
             decoded.width, decoded.height,
         );
+
+        assert_eq!((decoded.width, decoded.height), (32, 24), "the shape is kept");
 
         // At least some pixel components must be non-zero — real frame data,
         // not a zero-filled placeholder.

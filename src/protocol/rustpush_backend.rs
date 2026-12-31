@@ -111,6 +111,8 @@ pub struct RustpushBackend {
     /// Live state of the running cloud sync, read by the sidebar progress
     /// display through `Backend::sync_progress`.
     sync_progress: Arc<StdMutex<SyncProgress>>,
+    /// Calls. Set once `start_receiving` has hooked them up.
+    facetime: Arc<StdMutex<Option<Arc<crate::facetime::FaceTime>>>>,
     /// Serialises 6005 recoveries. A failed send and the UI's resource
     /// watcher both react to the same failure; without this they each mint
     /// an auth cert and register in whichever order the network decides,
@@ -120,6 +122,20 @@ pub struct RustpushBackend {
     /// drop-triggered backfill and Sync Now can all start one; two at once
     /// would read the same cursor and race to write it back.
     sync_lock: Mutex<()>,
+    /// The iCloud clients the last sync made, for downloads and contacts.
+    icloud: Mutex<Option<Arc<ICloud>>>,
+    /// Held while signing in to iCloud, so two jobs don't do it at once.
+    signin_lock: Mutex<()>,
+}
+
+/// Clients signed in to the account's iCloud.
+struct ICloud {
+    messages: Arc<rustpush::cloud_messages::CloudMessagesClient<DefaultAnisetteProvider>>,
+    token_provider: Arc<TokenProvider<DefaultAnisetteProvider>>,
+    anisette: Anis,
+    config: Arc<dyn OSConfig>,
+    dsid: String,
+    account: AppleAcct,
 }
 
 /// Marks a cloud sync as running for its whole duration, including every
@@ -157,9 +173,127 @@ impl RustpushBackend {
             config: StdMutex::new(None),
             conn: StdMutex::new(None),
             sync_progress: Arc::new(StdMutex::new(SyncProgress::default())),
+            facetime: Arc::default(),
             heal_lock: Mutex::new(()),
             sync_lock: Mutex::new(()),
+            icloud: Mutex::new(None),
+            signin_lock: Mutex::new(()),
         }
+    }
+
+    /// Sign the iCloud clients in with the account in memory and the keys on
+    /// disk, replacing any earlier ones.
+    async fn new_icloud(&self) -> Result<Arc<ICloud>, String> {
+        // Need all three session handles; if any is missing, the session isn't
+        // fully set up yet, so we can't sync.
+        let account = self.account.lock().unwrap().clone();
+        let anisette = self.anisette.lock().unwrap().clone();
+        let config = self.config.lock().unwrap().clone();
+        let (account, anisette, config) = match (account, anisette, config) {
+            (Some(a), Some(an), Some(c)) => (a, an, c),
+            _ => {
+                return Err("session is not fully signed in yet".to_string());
+            }
+        };
+
+        // Build Arc<dyn OSConfig> from the JoinedOSConfig by matching on the
+        // concrete variant — each inner type already implements OSConfig.
+        let config_arc: Arc<dyn OSConfig> = match &config {
+            api::JoinedOSConfig::MacOS(conf) => conf.clone(),
+            api::JoinedOSConfig::Relay(conf) => conf.clone(),
+        };
+
+        // Read persisted CloudKit and Keychain state from disk (written by
+        // `do_login` inside `api::verify_2fa`/`api::verify_2fa_sms`).
+        let dir = std::path::PathBuf::from(&self.state_path);
+        let cloudkit_state: rustpush::cloudkit::CloudKitState =
+            match plist::from_file(dir.join("cloudkit.plist")) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("sync: failed to read cloudkit.plist: {e}");
+                    return Err(format!("cannot read cloudkit.plist: {e}"));
+                }
+            };
+        let keychain_state: rustpush::keychain::KeychainClientState =
+            match plist::from_file(dir.join("keychain.plist")) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("sync: failed to read keychain.plist: {e}");
+                    return Err(format!("cannot read keychain.plist: {e}"));
+                }
+            };
+        // Which Apple account the sync cursor must belong to.
+        let account_dsid = keychain_state.dsid.clone();
+
+        // Build the TokenProvider from the in-memory AppleAccount.
+        // This is the same `TokenProvider` used by the CloudKit and Keychain
+        // clients to authenticate with Apple's token service.
+        // (Previously this block injected a cached MME delegate here to
+        // skip the Apple auth round-trip on launch. That optimization was
+        // removed along with the rest of the MME cache because it caused
+        // the IDS cert to stay bad whenever the rereg failed.)
+        let token_provider = TokenProvider::new(account.clone(), config_arc.clone());
+
+        // Build the CloudKitClient.
+        let ck_client: Arc<rustpush::cloudkit::CloudKitClient<_>> = Arc::new(
+            rustpush::cloudkit::CloudKitClient {
+                state: DebugRwLock::new(cloudkit_state),
+                anisette: anisette.clone(),
+                config: config_arc.clone(),
+                token_provider: token_provider.clone(),
+            },
+        );
+
+        // Build the KeychainClient, wired to persist state changes back to
+        // disk via the `update_state` callback.
+        let kc_path = dir.join("keychain.plist");
+        let kc_client: Arc<rustpush::keychain::KeychainClient<_>> = Arc::new(
+            rustpush::keychain::KeychainClient {
+                anisette: anisette.clone(),
+                token_provider: token_provider.clone(),
+                state: DebugRwLock::new(keychain_state),
+                config: config_arc.clone(),
+                update_state: Box::new(move |update| {
+                    if let Err(e) = plist::to_file_xml(&kc_path, update) {
+                        log::warn!("sync: failed to write keychain.plist: {e}");
+                    }
+                }),
+                container: Mutex::new(None),
+                security_container: Mutex::new(None),
+                client: ck_client.clone(),
+            },
+        );
+
+        // Build the CloudMessagesClient — the HTTP client that talks to Apple's
+        // CloudKit sync endpoint.
+        let msg_client =
+            rustpush::cloud_messages::CloudMessagesClient::new(ck_client, kc_client);
+        let icloud = Arc::new(ICloud {
+            messages: Arc::new(msg_client),
+            token_provider,
+            anisette,
+            config: config_arc,
+            dsid: account_dsid,
+            account,
+        });
+        *self.icloud.lock().await = Some(icloud.clone());
+        Ok(icloud)
+    }
+
+    /// The iCloud clients, made now if no sync has yet.
+    async fn icloud(&self) -> Result<Arc<ICloud>, String> {
+        if let Some(icloud) = self.icloud.lock().await.clone() {
+            return Ok(icloud);
+        }
+        // Not while a sync signs in; it leaves its clients behind for us.
+        let _serial = self.signin_lock.lock().await;
+        if let Some(icloud) = self.icloud.lock().await.clone() {
+            return Ok(icloud);
+        }
+        if self.account.lock().unwrap().is_none() {
+            self.reconstruct_account(false).await?;
+        }
+        self.new_icloud().await
     }
 
     /// Reconstruct the AppleAccount from the encrypted credentials in
@@ -493,10 +627,31 @@ impl RustpushBackend {
 /// zone-key and record-decryption calls with the walk direction as a
 /// parameter, and serves both orders through [`crate::sync::CloudKitSync`].
 struct CloudZoneFetcher<P: rustpush::AnisetteProvider> {
-    client: rustpush::cloud_messages::CloudMessagesClient<P>,
+    client: Arc<rustpush::cloud_messages::CloudMessagesClient<P>>,
 }
 
 impl<P: rustpush::AnisetteProvider + Send + Sync> CloudZoneFetcher<P> {
+    /// One page of the message zone. Records arrive as rustpush's wire type
+    /// and are handed on decoded.
+    async fn fetch_messages(
+        &self,
+        token: Option<Vec<u8>>,
+        newest_first: bool,
+    ) -> std::result::Result<
+        (Vec<u8>, std::collections::HashMap<String, Option<rustpush::cloud_messages::CloudMessage>>, i32),
+        PushError,
+    > {
+        let (token, page, status) = self
+            .fetch_zone::<rustpush::cloud_messages::RemoteCloudMessage>(
+                "messageManateeZone",
+                token,
+                newest_first,
+            )
+            .await?;
+        let page = page.into_iter().map(|(id, cm)| (id, cm.map(Into::into))).collect();
+        Ok((token, page, status))
+    }
+
     async fn fetch_zone<T: rustpush::cloudkit_proto::CloudKitRecord>(
         &self,
         zone_name: &str,
@@ -550,10 +705,15 @@ impl<P: rustpush::AnisetteProvider + Send + Sync> CloudZoneFetcher<P> {
                 }
                 Err(e) => return Err(e),
             };
-            results.insert(
-                identifier,
-                Some(T::from_record_encrypted(&record.record_field, Some(&pcskey))),
-            );
+            let decoded = rustpush::cloudkit_proto::decode_or_skip(|| {
+                T::from_record_encrypted(&record.record_field, Some(&pcskey))
+            });
+            match decoded {
+                Some(item) => {
+                    results.insert(identifier, Some(item));
+                }
+                None => log::warn!("{zone_name}: skipping a record that can't be read"),
+            }
         }
         Ok((
             response.sync_continuation_token().to_vec(),
@@ -572,7 +732,7 @@ impl<P: rustpush::AnisetteProvider + Send + Sync> crate::sync::CloudKitSync for 
         (Vec<u8>, std::collections::HashMap<String, Option<rustpush::cloud_messages::CloudMessage>>, i32),
         PushError,
     > {
-        self.fetch_zone("messageManateeZone", continuation_token, true).await
+        self.fetch_messages(continuation_token, true).await
     }
 
     async fn fetch_chat_page(
@@ -592,7 +752,7 @@ impl<P: rustpush::AnisetteProvider + Send + Sync> crate::sync::CloudKitSync for 
         (Vec<u8>, std::collections::HashMap<String, Option<rustpush::cloud_messages::CloudMessage>>, i32),
         PushError,
     > {
-        self.fetch_zone("messageManateeZone", continuation_token, false).await
+        self.fetch_messages(continuation_token, false).await
     }
 
     async fn fetch_chat_changes(
@@ -603,6 +763,20 @@ impl<P: rustpush::AnisetteProvider + Send + Sync> crate::sync::CloudKitSync for 
         PushError,
     > {
         self.fetch_zone("chatManateeZone", continuation_token, false).await
+    }
+
+    async fn fetch_attachment_changes(
+        &self,
+        continuation_token: Option<Vec<u8>>,
+    ) -> std::result::Result<
+        (Vec<u8>, std::collections::HashMap<String, Option<rustpush::cloud_messages::AttachmentMeta>>, i32),
+        PushError,
+    > {
+        let (token, page, status) = self
+            .fetch_zone::<rustpush::cloud_messages::CloudAttachment>("attachmentManateeZone", continuation_token, false)
+            .await?;
+        let page = page.into_iter().map(|(id, a)| (id, a.map(|a| a.cm.0))).collect();
+        Ok((token, page, status))
     }
 }
 
@@ -620,7 +794,7 @@ async fn log_message_chat_ids<P: rustpush::AnisetteProvider + Send + Sync>(
     chat_cache: &crate::sync::CloudChatCache,
 ) {
     let page = match fetcher
-        .fetch_zone::<rustpush::cloud_messages::CloudMessage>("messageManateeZone", None, true)
+        .fetch_messages(None, true)
         .await
     {
         Ok((_, page, _)) => page,
@@ -1157,11 +1331,28 @@ impl Backend for RustpushBackend {
     async fn setup_push(&self, config: &Config, identity: &Identity) -> Result<Connection> {
         // Store the OS config for later use by sync_missed_messages.
         *self.config.lock().unwrap() = Some(cfg(config).clone());
-        // `state: None` = fresh connection. For session restore,
-        // pass the saved Option<APSState> here instead.
+        // Reuse an activation this Mac already has; `None` asks Apple for one.
+        let saved = api::saved_push(&self.state_path, cfg(config));
+        log::info!("push activation: {}", if saved.is_some() { "reusing" } else { "new" });
         let (conn, err) =
-            api::setup_push(cfg(config), ident(identity), None, self.state_path.clone()).await;
+            api::setup_push(cfg(config), ident(identity), saved, self.state_path.clone()).await;
         if let Some(e) = err {
+            // Without activation there is no push token, so neither the 2FA
+            // prompt nor iMessage can work. Stop here: going on would leave
+            // the connection asking Apple again and again.
+            if matches!(e, api::PushError::AlbertCertParseError) {
+                anyhow::bail!(
+                    "Apple refused to activate this device, so sign-in and the 2FA code \
+                     can't work yet. This build's activation certificate has expired; \
+                     trying again won't help."
+                );
+            }
+            if let api::PushError::APSConnectError(status) = e {
+                anyhow::bail!(
+                    "Apple's push service refused this device's activation (status {status}), \
+                     so the 2FA code can't arrive. If OpenBubbles is open, quit it and try again once."
+                );
+            }
             log::warn!("setup_push returned a non-fatal error: {e:?}");
         }
         *self.conn.lock().unwrap() = Some(conn.clone());
@@ -1403,6 +1594,27 @@ impl Backend for RustpushBackend {
     ) -> std::sync::Arc<tokio::sync::Notify> {
         let conn = conn(connection).conn.clone();
         let imclient = client(c).clone();
+        if let Some(config) = self.config.lock().unwrap().clone() {
+            let (tx, rx) = async_channel::unbounded();
+            let slot = Arc::clone(&self.facetime);
+            let start = crate::facetime::FaceTime::start(
+                conn.inner().clone(),
+                imclient.identity.clone(),
+                config.config(),
+                handles.clone(),
+                std::path::PathBuf::from(&self.state_path),
+                tx,
+            );
+            let notify = notify.clone();
+            crate::runtime::runtime().spawn(async move {
+                *slot.lock().unwrap() = Some(start.await);
+                while let Ok(event) = rx.recv().await {
+                    if notify.send(RecvEvent::FaceTime(event)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         let imclient_for_watch = imclient.clone(); // retained for the resource-state watcher
         let notify_for_watch = notify.clone(); // retained for the resource-state watcher
         let kick = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -1520,8 +1732,29 @@ impl Backend for RustpushBackend {
                                         }
                                         _ => None,
                                     };
+                                    // A sticker shows once its picture is here.
+                                    let sticker = match (&ingest, sticker_picture(&inst.message)) {
+                                        (Ingest::Tapback(t), Some(p)) => Some((t.clone(), p.clone())),
+                                        _ => None,
+                                    };
                                     if let Err(e) = store.apply(ingest).await {
                                         log::warn!("store apply error: {e:#}");
+                                    }
+                                    if let Some((mut tapback, picture)) = sticker {
+                                        let conn = conn.clone();
+                                        let store = store.clone();
+                                        let notify = notify.clone();
+                                        crate::runtime::runtime().spawn(async move {
+                                            let _permit = ATTACHMENT_DOWNLOADS.acquire().await;
+                                            tapback.detail =
+                                                download_sticker(picture, conn.inner(), &tapback.guid).await;
+                                            if tapback.detail.is_some() {
+                                                if let Err(e) = store.apply(Ingest::Tapback(tapback)).await {
+                                                    log::warn!("store apply sticker: {e:#}");
+                                                }
+                                                let _ = notify.send(RecvEvent::Applied).await;
+                                            }
+                                        });
                                     }
                                     // Sender-generated link preview (iMessage rich link):
                                     // rustpush already pulled the balloon body and gave us
@@ -1581,7 +1814,8 @@ impl Backend for RustpushBackend {
                                     }
                                     // Acknowledge inbound content with a Delivered receipt
                                     // to the sender's devices.
-                                    if SEND_DELIVERED_RECEIPTS && is_incoming_content(&inst, &handles) {
+                                    // Texts have no such thing.
+                                    if SEND_DELIVERED_RECEIPTS && !inst.message.is_sms() && is_incoming_content(&inst, &handles) {
                                         send_receipt_for(&imclient, &inst, &handles, false).await;
                                     }
                                     match attachment_guid {
@@ -1630,7 +1864,7 @@ impl Backend for RustpushBackend {
                                             let _ = notify
                                                 .send(RecvEvent::Typing {
                                                     chat_key,
-                                                    from: inst.sender.clone(),
+                                                    from: author(&inst).map(String::from),
                                                     typing: false,
                                                     superseded: true,
                                                 })
@@ -1733,9 +1967,15 @@ impl Backend for RustpushBackend {
         guid: String,
         reply: Option<crate::store::ReplyTo>,
     ) -> Result<IncomingMessage> {
+        if chat.participants.iter().any(|p| crate::store::is_placeholder(p)) {
+            // Only some members are known; sending would start another group.
+            anyhow::bail!("this group can only be replied to from your phone");
+        }
         let imclient = client(c).clone();
         let conversation = conversation_from(chat);
-        let mut normal = NormalMessage::new(text.clone(), MessageType::IMessage);
+        let route = Route::of(&imclient, chat, my_handle).await?;
+        let (my_handle, reply) = (route.sender.as_str(), reply.filter(|_| !route.sms));
+        let mut normal = NormalMessage::new(text.clone(), route.service());
         // An inline reply: rustpush writes these as `r:<part>:<guid>`.
         normal.reply_guid = reply.as_ref().map(|r| r.guid.clone());
         normal.reply_part = reply.as_ref().map(|r| r.part.clone());
@@ -1841,7 +2081,7 @@ impl Backend for RustpushBackend {
             sender: Some(my_handle.to_string()),
             is_from_me: true,
             text: Some(text),
-            service: Some("iMessage".into()),
+            service: Some(service_str(&route.service())),
             date,
             reply_to_guid: reply.as_ref().map(|r| r.guid.clone()),
             reply_part: reply.map(|r| r.part),
@@ -1873,6 +2113,46 @@ impl Backend for RustpushBackend {
             .send(&mut inst)
             .await
             .map_err(|e| anyhow::anyhow!("send reaction failed: {e:?}"))?;
+        Ok(())
+    }
+
+    async fn send_sticker(
+        &self,
+        c: &ImClient,
+        connection: &Connection,
+        chat: &ChatRef,
+        my_handle: &str,
+        target_guid: &str,
+        target_text: &str,
+        path: String,
+        guid: String,
+    ) -> Result<()> {
+        use std::io::Seek;
+        let imclient = client(c).clone();
+        let aps = conn(connection).conn.clone();
+        let hash = {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(tokio::fs::read(&path).await?);
+            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let mut file = std::fs::File::open(&path)?;
+        let prepared = MMCSFile::prepare_put(&mut file)
+            .await
+            .map_err(|e| anyhow::anyhow!("prepare sticker: {e:?}"))?;
+        file.rewind()?;
+        let picture = Attachment::new_mmcs(
+            aps.inner(), &prepared, file, "image/png", "public.png", "sticker.png", |_, _| {},
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("upload sticker: {e:?}"))?;
+        let reaction = sticker_reaction(picture, hash);
+        let mut inst =
+            build_react_message_inst(chat, my_handle, target_guid, None, target_text, &reaction);
+        inst.id = guid;
+        imclient
+            .send(&mut inst)
+            .await
+            .map_err(|e| anyhow::anyhow!("send sticker failed: {e:?}"))?;
         Ok(())
     }
 
@@ -1920,6 +2200,8 @@ impl Backend for RustpushBackend {
         let imclient = client(c).clone();
         let aps = conn(connection).conn.clone();
         let conversation = conversation_from(chat);
+        let route = Route::of(&imclient, chat, my_handle).await?;
+        let (my_handle, reply) = (route.sender.as_str(), reply.filter(|_| !route.sms));
         let uti = mime_to_uti(&mime);
 
         // Upload to MMCS (the file is read twice: once to prepare, once to send).
@@ -1935,10 +2217,12 @@ impl Backend for RustpushBackend {
                 .await
                 .map_err(|e| anyhow::anyhow!("upload attachment: {e:?}"))?;
 
-        let mut normal = NormalMessage::new(String::new(), MessageType::IMessage);
+        let mut normal = NormalMessage::new(String::new(), route.service());
         normal.parts = build_attachment_message_parts(text.as_deref(), attachment);
         normal.reply_guid = reply.as_ref().map(|r| r.guid.clone());
         normal.reply_part = reply.as_ref().map(|r| r.part.clone());
+        // Shown with a waveform instead of as a file.
+        normal.voice = mime == crate::voice::MIME && !route.sms;
         let mut inst = MessageInst::new(conversation, my_handle, Message::Message(normal));
         inst.id = guid.clone();
         let date = now_ms();
@@ -1992,7 +2276,7 @@ impl Backend for RustpushBackend {
             sender: Some(my_handle.to_string()),
             is_from_me: true,
             text,
-            service: Some("iMessage".into()),
+            service: Some(service_str(&route.service())),
             date,
             attachments: vec![AttachmentRecord {
                 mime: Some(mime),
@@ -2014,6 +2298,10 @@ impl Backend for RustpushBackend {
         read: bool,
         target_guid: String,
     ) {
+        // Texts have no receipts.
+        if chat.is_sms() {
+            return;
+        }
         let imclient = client(c).clone();
         let conversation = conversation_from(chat);
         let my_handle = my_handle.to_string();
@@ -2043,10 +2331,19 @@ impl Backend for RustpushBackend {
         });
     }
 
+    fn facetime(&self) -> Option<Arc<crate::facetime::FaceTime>> {
+        self.facetime.lock().unwrap().clone()
+    }
+
     fn sign_out(&self) {
+        *self.facetime.lock().unwrap() = None;
         self.reverify_cancel();
         *self.saved_reverify.lock().unwrap() = None;
         api::clear_session(&self.state_path);
+        crate::contacts_icloud::forget(std::path::Path::new(&self.state_path));
+        if let Ok(mut icloud) = self.icloud.try_lock() {
+            *icloud = None;
+        }
     }
 
     #[cfg(feature = "rustpush")]
@@ -2067,6 +2364,7 @@ impl Backend for RustpushBackend {
         // restart), try to reconstruct the AppleAccount from gsa.plist.
         // On failure (the common case until the follow-up stores the APS
         // connection), the method falls through to the default-return path.
+        let signing_in = self.signin_lock.lock().await;
         if self.account.lock().unwrap().is_none() {
             if let Err(reason) = self.reconstruct_account(force).await {
                 log::warn!("sync_missed_messages: cannot sign in to iCloud: {reason}");
@@ -2074,99 +2372,15 @@ impl Backend for RustpushBackend {
             }
         }
 
-        // Need all three session handles; if any is missing, the session isn't
-        // fully set up yet, so we can't sync.
-        let account = self.account.lock().unwrap().clone();
-        let anisette = self.anisette.lock().unwrap().clone();
-        let config = self.config.lock().unwrap().clone();
-        let (account, anisette, config) = match (account, anisette, config) {
-            (Some(a), Some(an), Some(c)) => (a, an, c),
-            _ => {
-                log::warn!("sync_missed_messages: session state not fully populated");
-                return crate::sync::SyncResult::failed(
-                    "session is not fully signed in yet".to_string(),
-                );
-            }
+        let icloud = match self.new_icloud().await {
+            Ok(icloud) => icloud,
+            Err(reason) => return crate::sync::SyncResult::failed(reason),
         };
-
-        // Build Arc<dyn OSConfig> from the JoinedOSConfig by matching on the
-        // concrete variant — each inner type already implements OSConfig.
-        let config_arc: Arc<dyn OSConfig> = match &config {
-            api::JoinedOSConfig::MacOS(conf) => conf.clone(),
-            api::JoinedOSConfig::Relay(conf) => conf.clone(),
-        };
-
-        // Read persisted CloudKit and Keychain state from disk (written by
-        // `do_login` inside `api::verify_2fa`/`api::verify_2fa_sms`).
+        drop(signing_in);
+        let (account, account_dsid) = (icloud.account.clone(), icloud.dsid.clone());
         let dir = std::path::PathBuf::from(&self.state_path);
-        let cloudkit_state: rustpush::cloudkit::CloudKitState =
-            match plist::from_file(dir.join("cloudkit.plist")) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::warn!("sync: failed to read cloudkit.plist: {e}");
-                    return crate::sync::SyncResult::failed(format!(
-                        "cannot read cloudkit.plist: {e}"
-                    ));
-                }
-            };
-        let keychain_state: rustpush::keychain::KeychainClientState =
-            match plist::from_file(dir.join("keychain.plist")) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::warn!("sync: failed to read keychain.plist: {e}");
-                    return crate::sync::SyncResult::failed(format!(
-                        "cannot read keychain.plist: {e}"
-                    ));
-                }
-            };
-        // Which Apple account the sync cursor must belong to.
-        let account_dsid = keychain_state.dsid.clone();
 
-        // Build the TokenProvider from the in-memory AppleAccount.
-        // This is the same `TokenProvider` used by the CloudKit and Keychain
-        // clients to authenticate with Apple's token service.
-        // (Previously this block injected a cached MME delegate here to
-        // skip the Apple auth round-trip on launch. That optimization was
-        // removed along with the rest of the MME cache because it caused
-        // the IDS cert to stay bad whenever the rereg failed.)
-        let token_provider = TokenProvider::new(account.clone(), config_arc.clone());
-
-        // Build the CloudKitClient.
-        let ck_client: Arc<rustpush::cloudkit::CloudKitClient<_>> = Arc::new(
-            rustpush::cloudkit::CloudKitClient {
-                state: DebugRwLock::new(cloudkit_state),
-                anisette: anisette.clone(),
-                config: config_arc.clone(),
-                token_provider: token_provider.clone(),
-            },
-        );
-
-        // Build the KeychainClient, wired to persist state changes back to
-        // disk via the `update_state` callback.
-        let kc_path = dir.join("keychain.plist");
-        let kc_client: Arc<rustpush::keychain::KeychainClient<_>> = Arc::new(
-            rustpush::keychain::KeychainClient {
-                anisette: anisette.clone(),
-                token_provider: token_provider.clone(),
-                state: DebugRwLock::new(keychain_state),
-                config: config_arc.clone(),
-                update_state: Box::new(move |update| {
-                    if let Err(e) = plist::to_file_xml(&kc_path, update) {
-                        log::warn!("sync: failed to write keychain.plist: {e}");
-                    }
-                }),
-                container: Mutex::new(None),
-                security_container: Mutex::new(None),
-                client: ck_client.clone(),
-            },
-        );
-
-        // Build the CloudMessagesClient — the HTTP client that talks to Apple's
-        // CloudKit sync endpoint.
-        let msg_client =
-            rustpush::cloud_messages::CloudMessagesClient::new(ck_client, kc_client);
-
-        let fetcher = CloudZoneFetcher { client: msg_client };
+        let fetcher = CloudZoneFetcher { client: icloud.messages.clone() };
 
         // Manual sync only: log the shape of the zones Apple uses for
         // "Recently Deleted" and message edits, so deletions that are not
@@ -2334,6 +2548,19 @@ impl Backend for RustpushBackend {
         )
         .await;
         let mut result = result;
+        if result.error.is_none() && cursor.messages_complete {
+            let started = std::time::Instant::now();
+            let saved = crate::sync::sync_attachments_with_cursor(&fetcher, store, &mut cursor, |c| {
+                if let Err(e) = crate::sync::write_cursor(&dir, c) {
+                    log::warn!("cannot persist sync cursor: {e}");
+                }
+            })
+            .await;
+            match saved {
+                Ok(n) => log::info!("attachment zone: {n} attachments recorded in {:?}", started.elapsed()),
+                Err(e) => log::warn!("attachment zone sync failed: {e:?}"),
+            }
+        }
         // Records CloudKit holds that are not messages we can show (group
         // membership changes keep a differently shaped `msgProto`, which
         // rustpush reads as empty): one counted line per sync, no bytes.
@@ -2369,6 +2596,7 @@ impl Backend for RustpushBackend {
             );
             api::clear_account_session(&self.state_path);
             *self.account.lock().unwrap() = None;
+            *self.icloud.lock().await = None;
             *self.session_restored.lock().unwrap() = false;
             result.error = Some(format!(
                 "{APPLE_LOGIN_FAILED_PREFIX}: Apple requires Apple ID verification again; re-enter your Apple ID password to verify again ({reason})"
@@ -2389,6 +2617,79 @@ impl Backend for RustpushBackend {
             }
         }
         result
+    }
+
+    async fn sync_contacts(&self) -> std::result::Result<bool, String> {
+        let icloud = self.icloud().await?;
+        let token = icloud
+            .token_provider
+            .get_mme_token("mmeAuthToken")
+            .await
+            .map_err(|e| format!("no iCloud token: {e}"))?;
+        let (delegate, _) = icloud.token_provider.mme_state().await.ok_or("no iCloud settings")?;
+        let url = delegate
+            .config
+            .get("com.apple.Dataclass.Contacts")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get("url"))
+            .and_then(|v| v.as_string())
+            .ok_or("iCloud Contacts is off for this account")?
+            .to_string();
+        let mut headers = icloud
+            .anisette
+            .lock()
+            .await
+            .get_headers()
+            .await
+            .map_err(|e| format!("no device headers: {e}"))?
+            .clone();
+        headers.insert(
+            "X-MMe-Client-Info".into(),
+            icloud
+                .config
+                .get_mme_clientinfo("com.apple.AppleAccount/1.0 (com.apple.Contacts/2695.500.71)"),
+        );
+        let started = std::time::Instant::now();
+        let account = crate::contacts_icloud::Account { dsid: icloud.dsid.clone(), token, url, headers };
+        let done = crate::contacts_icloud::sync(std::path::Path::new(&self.state_path), account)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        log::info!("iCloud contacts: {done:?} in {:?}", started.elapsed());
+        Ok(done.anything_new())
+    }
+
+    async fn download_cloud_attachment(
+        &self,
+        attachment: &crate::store::StoredAttachment,
+    ) -> std::result::Result<std::path::PathBuf, String> {
+        let (Some(guid), Some(record)) = (&attachment.guid, attachment.cloud_record.clone()) else {
+            return Err("this file is not in iCloud".into());
+        };
+        let safe: String =
+            guid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let ext = ext_for(attachment.mime.as_deref().unwrap_or(""), attachment.name.as_deref().unwrap_or(""));
+        let dir = attachments_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{safe}{ext}"));
+        if path.is_file() {
+            return Ok(path);
+        }
+        let client = self.icloud().await?.messages.clone();
+        let _slot = ATTACHMENT_DOWNLOADS.acquire().await.map_err(|e| e.to_string())?;
+        // In its own task: the client panics on a record it can't read.
+        let target = path.clone();
+        tokio::spawn(async move {
+            crate::attachment_cache::download_to_path(&target, |file| {
+                Box::pin(async move {
+                    client.download_attachment(std::collections::HashMap::from([(record, file)])).await
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|_| "iCloud sent a file that can't be read".to_string())??;
+        Ok(path)
     }
 
     fn sync_progress(&self) -> SyncProgress {
@@ -3251,12 +3552,8 @@ fn variant_name(m: &Message) -> &'static str {
 pub fn ingest_from(inst: &MessageInst, my_handles: &[String]) -> Ingest {
     let guid = inst.id.clone();
     let date = inst.sent_timestamp as i64;
-    let sender = inst.sender.clone();
-    let is_from_me = inst
-        .sender
-        .as_deref()
-        .map(|s| my_handles.iter().any(|h| h.eq_ignore_ascii_case(s)))
-        .unwrap_or(false);
+    let sender = author(inst).map(String::from);
+    let is_from_me = is_from_me(inst, my_handles);
 
     // Receipts and tapbacks carry no conversation; content messages do.
     let chat = |service: Option<String>| -> ChatRef {
@@ -3300,6 +3597,10 @@ pub fn ingest_from(inst: &MessageInst, my_handles: &[String]) -> Ingest {
                 associated_guid: r.to_uuid.clone(),
                 associated_part: r.to_part.map(|p| p.to_string()),
                 associated_type,
+                detail: match &r.reaction {
+                    ReactMessageType::React { reaction: Reaction::Emoji(emoji), .. } => Some(emoji.clone()),
+                    _ => None,
+                },
             }),
             None => Ingest::Ignored("react-nonstandard"),
         },
@@ -3309,6 +3610,10 @@ pub fn ingest_from(inst: &MessageInst, my_handles: &[String]) -> Ingest {
         },
         Message::Read => Ingest::Receipt(Receipt::Read { guid, date }),
         Message::Delivered => Ingest::Receipt(Receipt::Delivered { guid, date }),
+        // The phone couldn't send a text we handed it.
+        Message::SmsConfirmSent(false) => {
+            Ingest::SendFailed { guid, category: crate::store::SendErrorCategory::Other }
+        }
         other => Ingest::Ignored(variant_name(other)),
     }
 }
@@ -3328,7 +3633,8 @@ fn attachments_dir() -> std::path::PathBuf {
 
 fn ext_for(mime: &str, name: &str) -> String {
     if let Some(dot) = name.rfind('.') {
-        if dot + 1 < name.len() {
+        // The sender chose the name, so it must not be able to name a folder.
+        if dot + 1 < name.len() && name[dot + 1..].chars().all(|c| c.is_ascii_alphanumeric()) {
             return name[dot..].to_string();
         }
     }
@@ -3367,6 +3673,7 @@ fn mime_to_uti(mime: &str) -> String {
         "video/mp4" => "public.mpeg-4",
         "video/quicktime" => "com.apple.quicktime-movie",
         "application/pdf" => "com.adobe.pdf",
+        crate::voice::MIME => "com.apple.coreaudio-format",
         _ => "public.data",
     }
     .to_string()
@@ -3453,11 +3760,12 @@ fn service_str(t: &MessageType) -> String {
     }
 }
 
-/// Apple tapback code: 2000-2005 add, 3000-3005 remove. `None` for emoji /
-/// sticker / extension reactions we don't model yet (logged as Ignored).
+/// Apple tapback code (see `crate::store::reaction_code`); `None` for app
+/// messages (polls, games), which aren't reactions.
 fn tapback_type(t: &ReactMessageType) -> Option<i64> {
-    let ReactMessageType::React { reaction, enable } = t else {
-        return None;
+    let (reaction, enable) = match t {
+        ReactMessageType::React { reaction, enable } => (reaction, enable),
+        ReactMessageType::Extension { spec, .. } => return spec.balloon.is_none().then_some(1000),
     };
     let idx: i64 = match reaction {
         Reaction::Heart => 0,
@@ -3466,9 +3774,43 @@ fn tapback_type(t: &ReactMessageType) -> Option<i64> {
         Reaction::Laugh => 3,
         Reaction::Emphasize => 4,
         Reaction::Question => 5,
-        _ => return None,
+        Reaction::Emoji(_) => 6,
+        Reaction::Sticker { .. } => 7,
     };
     Some(if *enable { 2000 + idx } else { 3000 + idx })
+}
+
+/// The picture of a sticker someone reacted with or stuck on a message.
+fn sticker_picture(message: &Message) -> Option<&Attachment> {
+    let Message::React(react) = message else { return None };
+    let body = match &react.reaction {
+        ReactMessageType::React { reaction: Reaction::Sticker { body, .. }, enable: true } => body,
+        ReactMessageType::Extension { spec, body, .. } if spec.balloon.is_none() => body,
+        _ => return None,
+    };
+    body.0.iter().find_map(|p| match &p.part {
+        MessagePart::Attachment(a) => Some(a),
+        _ => None,
+    })
+}
+
+/// Save a received sticker's picture; the path, or `None` if that failed.
+async fn download_sticker(picture: Attachment, conn: &APSConnection, guid: &str) -> Option<String> {
+    let dir = attachments_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let safe: String =
+        guid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let path = dir.join(format!("{safe}_sticker{}", ext_for(&picture.mime, &picture.name)));
+    let conn = conn.clone();
+    let saved = crate::attachment_cache::download_to_path(&path, move |file| {
+        Box::pin(async move { picture.get_attachment(&conn, file, |_, _| {}).await })
+    })
+    .await;
+    if let Err(e) = saved {
+        log::warn!("sticker download failed: {e}");
+        return None;
+    }
+    Some(path.to_string_lossy().into_owned())
 }
 
 // --- link preview extraction ---
@@ -3617,9 +3959,75 @@ fn extract_link_preview(guid: &str, lm: &LinkMeta) -> Option<MessageLinkPreview>
 /// Default: acknowledge inbound messages with Delivered receipts.
 const SEND_DELIVERED_RECEIPTS: bool = true;
 
+/// How a message leaves: straight to the other person, or as a text (SMS)
+/// that the user's iPhone sends for us.
+struct Route {
+    sms: bool,
+    /// The address of ours it is from; for a text, the phone's number.
+    sender: String,
+}
+
+/// Apple's channel between a phone and the user's other devices for texts.
+const SMS_TOPIC: &str = "com.apple.private.alloy.sms";
+
+impl Route {
+    fn choose(chat: &ChatRef, my_handle: &str, handles: &[String]) -> Result<Route> {
+        if !chat.is_sms() {
+            return Ok(Route { sms: false, sender: my_handle.to_string() });
+        }
+        let is_mine = |p: &String| handles.iter().any(|h| h.eq_ignore_ascii_case(p));
+        for other in chat.participants.iter().filter(|p| !is_mine(p)) {
+            let number = other.strip_prefix("tel:").unwrap_or_default();
+            if !number.chars().any(|c| c.is_ascii_digit()) || number.chars().any(char::is_alphabetic) {
+                anyhow::bail!("{}", crate::protocol::NO_TEXT_REPLY);
+            }
+        }
+        // Texts go from the phone's number, whatever address iMessages use.
+        let phone = |h: &&String| h.starts_with("tel:");
+        let sender = Some(my_handle.to_string())
+            .filter(|h| h.starts_with("tel:"))
+            .or_else(|| chat.participants.iter().filter(|p| is_mine(p)).find(phone).cloned())
+            .or_else(|| handles.iter().find(phone).cloned())
+            .ok_or_else(|| anyhow::anyhow!("{}", crate::protocol::NO_TEXT_FORWARDING))?;
+        Ok(Route { sms: true, sender })
+    }
+
+    /// [`Route::choose`], and for a text also makes sure that a phone is
+    /// there to take it: otherwise it would seem sent and go nowhere.
+    async fn of(imclient: &IMClient, chat: &ChatRef, my_handle: &str) -> Result<Route> {
+        let handles = imclient.identity.get_handles().await;
+        let route = Route::choose(chat, my_handle, &handles)?;
+        if route.sms {
+            let devices = imclient
+                .identity
+                .count_other_devices(SMS_TOPIC, &route.sender)
+                .await
+                .map_err(|e| anyhow::anyhow!("looking for the iPhone: {e:?}"))?;
+            log::info!("sending as a text through the iPhone ({devices} other devices)");
+            if devices == 0 {
+                anyhow::bail!("{}", crate::protocol::NO_TEXT_FORWARDING);
+            }
+        }
+        Ok(route)
+    }
+
+    fn service(&self) -> MessageType {
+        if self.sms {
+            MessageType::SMS { is_phone: false, using_number: self.sender.clone(), from_handle: None }
+        } else {
+            MessageType::IMessage
+        }
+    }
+}
+
 fn conversation_from(chat: &ChatRef) -> ConversationData {
     ConversationData {
-        participants: chat.participants.clone(),
+        participants: chat
+            .participants
+            .iter()
+            .filter(|p| !crate::store::is_placeholder(p))
+            .cloned()
+            .collect(),
         cv_name: chat.display_name.clone(),
         sender_guid: None,
         after_guid: None,
@@ -3634,9 +4042,17 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Who wrote a message. A text the phone passes on comes from the phone, so
+/// from our own number; the person who sent it is named inside.
+fn author(inst: &MessageInst) -> Option<&str> {
+    match &inst.message {
+        Message::Message(NormalMessage { service: MessageType::SMS { from_handle: Some(from), .. }, .. }) => Some(from),
+        _ => inst.sender.as_deref(),
+    }
+}
+
 fn is_from_me(inst: &MessageInst, handles: &[String]) -> bool {
-    inst.sender
-        .as_deref()
+    author(inst)
         .map(|s| handles.iter().any(|h| h.eq_ignore_ascii_case(s)))
         .unwrap_or(false)
 }
@@ -3791,6 +4207,39 @@ mod is_6005_error_tests {
             is_6005_error(&err),
             "DoNotRetry(ResourceFailure(AuthInvalid(6005))) must be detected as 6005"
         );
+    }
+}
+
+/// A picture stuck in the middle of a message's bubble, the way the iPhone's
+/// own stickers are sent.
+fn sticker_reaction(picture: Attachment, hash: String) -> ReactMessageType {
+    ReactMessageType::Extension {
+        spec: rustpush::ExtensionApp {
+            name: "Stickers".into(),
+            app_id: None,
+            bundle_id: "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.Stickers.UserGenerated.MessagesExtension".into(),
+            balloon: None,
+        },
+        body: MessageParts(vec![IndexedMessagePart {
+            part: MessagePart::Attachment(picture),
+            idx: Some(0),
+            ext: Some(rustpush::PartExtension::Sticker {
+                msg_width: 300.0,
+                rotation: 0.0,
+                sai: 0,
+                scale: 1.0,
+                update: None,
+                sli: 0,
+                normalized_x: 0.5,
+                normalized_y: 0.5,
+                version: 1,
+                hash,
+                safi: 0,
+                effect_type: 0,
+                sticker_id: new_guid(),
+            }),
+        }]),
+        is_meta: false,
     }
 }
 
@@ -3999,6 +4448,27 @@ mod tests {
         assert!(!line.contains("Secret Party"), "{line}");
         assert!(!line.contains("Old Name"), "{line}");
         assert!(line.contains("kind=Rename reply=false effect=false subject=false participants=2"), "{line}");
+    }
+
+    #[test]
+    fn sticker_and_emoji_codes() {
+        let picture = Attachment {
+            a_type: AttachmentType::Inline(vec![1]),
+            part: 0,
+            uti_type: "public.png".into(),
+            mime: "image/png".into(),
+            name: "sticker.png".into(),
+            iris: false,
+        };
+        let sticker = sticker_reaction(picture, "00".into());
+        assert_eq!(tapback_type(&sticker), Some(1000));
+        // The app's description must survive Apple's archive format.
+        let ReactMessageType::Extension { spec, .. } = &sticker else { unreachable!() };
+        assert!(spec.to_raw(false).expect("archives").1.is_none());
+        let message = Message::React(build_react_message("T", None, "Hi", &sticker));
+        assert_eq!(sticker_picture(&message).map(|p| p.name.as_str()), Some("sticker.png"));
+        let emoji = |enable| ReactMessageType::React { reaction: Reaction::Emoji("🎉".into()), enable };
+        assert_eq!((tapback_type(&emoji(true)), tapback_type(&emoji(false))), (Some(2006), Some(3006)));
     }
 
     /// Pin: the pure helper that builds the wire-level `ReactMessage` for
@@ -4844,6 +5314,67 @@ mod tests {
     /// This is the core mapping behavior for the "edit message" feature — the
     /// receive loop uses `Ingest::Edited` to locate and update the stored message
     /// in `Store::apply`.
+    #[test]
+    fn a_text_the_phone_passes_on_is_from_its_sender() {
+        let me = "tel:+15550000009";
+        let handles = vec![me.to_string()];
+        let text = |from: Option<&str>| {
+            let service = MessageType::SMS { is_phone: false, using_number: me.into(), from_handle: from.map(String::from) };
+            let chat = ConversationData {
+                participants: vec!["tel:12345".into(), me.into()],
+                cv_name: None,
+                sender_guid: None,
+                after_guid: None,
+            };
+            // Either way it is our own phone that hands it to us.
+            MessageInst::new(chat, me, Message::Message(NormalMessage::new("hi".into(), service)))
+        };
+        let (theirs, ours) = (text(Some("tel:12345")), text(None));
+        let marks = |inst: &MessageInst| match ingest_from(inst, &handles) {
+            Ingest::Message(m) => (m.sender, m.is_from_me, m.chat.key()),
+            _ => panic!("a message"),
+        };
+        let (a, b) = (marks(&theirs), marks(&ours));
+        assert_eq!((a.0.as_deref(), a.1), (Some("tel:12345"), false));
+        assert_eq!((b.0.as_deref(), b.1), (Some(me), true), "written on the phone");
+        assert_eq!(a.2, b.2, "one chat");
+        assert!(is_incoming_content(&theirs, &handles) && !is_incoming_content(&ours, &handles));
+    }
+
+    #[test]
+    fn texts_go_from_the_phone_number_through_the_phone() {
+        let handles = vec!["mailto:me@example.com".to_string(), "tel:+15550000009".to_string()];
+        let mut chat = ChatRef {
+            participants: vec!["tel:+15551111111".into(), "mailto:me@example.com".into()],
+            service: Some("SMS".into()),
+            ..Default::default()
+        };
+        let route = Route::choose(&chat, "mailto:me@example.com", &handles).unwrap();
+        assert!(route.sms);
+        assert_eq!(route.sender, "tel:+15550000009", "never from an email address");
+        let normal = NormalMessage::new("hi".into(), route.service());
+        let mut inst = MessageInst::new(conversation_from(&chat), &route.sender, Message::Message(normal));
+        assert!(inst.message.is_sms());
+        // It is handed to our own devices, not to the other person.
+        assert_eq!(inst.prepare_send(&handles), ["tel:+15550000009"]);
+
+        assert!(Route::choose(&chat, &handles[0], &handles[..1]).is_err(), "no phone number of ours");
+        chat.participants[0] = "tel:AIRLINE".into();
+        assert!(Route::choose(&chat, &handles[1], &handles).is_err(), "a name can't be texted");
+        chat.service = Some("iMessage".into());
+        let route = Route::choose(&chat, &handles[0], &handles).unwrap();
+        assert!(!route.sms && route.sender == handles[0]);
+    }
+
+    #[test]
+    fn a_text_the_phone_could_not_send_is_marked() {
+        let mut inst = MessageInst::new(conversation_from(&ChatRef::default()), "tel:+15550000009", Message::SmsConfirmSent(false));
+        inst.id = "GUID".into();
+        assert!(matches!(ingest_from(&inst, &[]), Ingest::SendFailed { guid, .. } if guid == "GUID"));
+        inst.message = Message::SmsConfirmSent(true);
+        assert!(matches!(ingest_from(&inst, &[]), Ingest::Ignored(_)));
+    }
+
     #[test]
     fn ingest_from_edit_returns_edited_ingest() {
         let chat = ChatRef {

@@ -1,0 +1,208 @@
+/* The look of Messages on the phone: round glass controls floating over the
+   content, big round faces, blue bubbles. Colours that differ between light
+   and dark are the --im-* variables, set in style.rs. */
+
+.glass-page .top-bar {
+  background-color: transparent;
+  background-image: linear-gradient(to bottom, var(--im-page) 25%, transparent);
+  box-shadow: none;
+}
+.glass-page .bottom-bar {
+  background-color: transparent;
+  background-image: linear-gradient(to top, var(--im-page) 10%, transparent);
+  box-shadow: none;
+}
+.glass-page headerbar { background: none; box-shadow: none; min-height: 52px; }
+
+.glass, .glass-page headerbar button.back, popover.chat-menu > contents, popover.message-menu > contents {
+  background-color: var(--im-glass);
+  background-image: linear-gradient(to bottom, var(--im-shine), transparent 45%);
+  border: 1px solid var(--im-edge);
+  box-shadow: 0 4px 18px var(--im-shadow);
+  backdrop-filter: blur(22px);
+}
+.glass { border-radius: 999px; transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 160ms ease-out; }
+popover.chat-menu > contents, popover.message-menu > contents { border-radius: 22px; padding: 6px; }
+popover.chat-menu button { border-radius: 14px; min-height: 34px; }
+popover.chat-menu > contents, popover.message-menu > contents { animation: menu-open 220ms cubic-bezier(0.2, 1.2, 0.4, 1); }
+@keyframes menu-open { from { opacity: 0; transform: scale(0.86); } to { opacity: 1; transform: none; } }
+
+button.glass, menubutton.glass > button {
+  min-width: 38px;
+  min-height: 38px;
+  padding: 0;
+  color: var(--im-text);
+}
+menubutton.glass > button { background: none; border-radius: 999px; }
+button.glass:hover, menubutton.glass:hover { background-color: var(--im-glass-hover); }
+.glass-page headerbar button.back { min-width: 38px; min-height: 38px; padding: 0; margin: 11px 0 11px 6px; border-radius: 999px; }
+/* Glass swells a little under a finger. */
+button.glass:active { transform: scale(1.12); }
+box.glass > button, box.glass > box > button {
+  background: none;
+  border-radius: 999px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 160ms ease-out;
+}
+box.glass > button:hover, box.glass > box > button:hover { background-color: alpha(currentColor, 0.1); }
+box.glass > button:active, box.glass > box > button:active { transform: scale(1.15); }
+
+/* The name and face at the top of a chat. */
+button.chat-heading { padding: 0; background: none; box-shadow: none; transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+button.chat-heading:active { transform: scale(0.95); }
+.chat-heading-name { padding: 2px 12px; margin-top: -7px; font-weight: 600; font-size: 0.88em; }
+
+/* --- chat list --- */
+listview.navigation-sidebar { background: none; padding: 0 6px; }
+listview.navigation-sidebar > row { padding: 0 2px; margin: 0; border-radius: 16px; transition: background-color 160ms ease-out; }
+listview.navigation-sidebar > row:first-child, listview.navigation-sidebar > row:last-child { background: none; }
+listview.navigation-sidebar > row:selected { background-color: var(--im-selected); color: var(--im-text); }
+.chat-row-lines { padding: 9px 0 8px 0; border-bottom: 1px solid var(--im-hairline); }
+row:selected .chat-row-lines { border-color: transparent; }
+.chat-row-name { font-weight: 600; }
+.unread-dot {
+  min-width: 10px;
+  min-height: 10px;
+  border-radius: 999px;
+  background-color: var(--im-blue);
+}
+.pins { padding: 0 0 10px 0; }
+button.pin-tile {
+  padding: 2px 2px 8px 2px;
+  border-radius: 20px;
+  font-weight: normal;
+  transition: transform 300ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 160ms, background-color 160ms ease-out;
+}
+button.pin-tile:hover { background: none; transform: scale(1.05); }
+button.pin-tile:active { background: none; transform: scale(0.93); }
+button.pin-tile.open { background-color: var(--im-selected); }
+button.pin-tile.dragging { opacity: 0.35; }
+button.pin-tile:drop(active) { box-shadow: none; background-color: alpha(var(--im-blue), 0.25); }
+.pin-preview {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background-color: var(--im-in);
+  color: var(--im-text);
+  box-shadow: 0 2px 8px var(--im-shadow);
+}
+
+/* --- timeline --- */
+.bubble { border-radius: 19px; padding: 7px 13px; transition: border-radius 200ms ease-out; }
+.bubble-in { background-color: var(--im-in); color: var(--im-text); }
+.bubble-out { background-image: linear-gradient(to bottom, #2b95ff, #0a7cff); background-color: #0a7cff; color: #ffffff; }
+.sms .bubble-out { background-image: linear-gradient(to bottom, #4cd964, #2bb84c); background-color: #2bb84c; }
+/* The last of a run is pinched towards who said it. */
+.tail.bubble-in, .tail > .bubble-in { border-bottom-left-radius: 5px; }
+.tail.bubble-out, .tail > .bubble-out { border-bottom-right-radius: 5px; }
+.reaction-chip, .reaction-chip-self { border-color: var(--im-page); }
+.reaction-chip { background-color: var(--im-in); color: var(--im-text); }
+.reaction-chip-self { background-color: #0a7cff; }
+.typing-dot { background-color: var(--im-dim); }
+.sender-name { color: var(--im-dim); font-weight: 500; margin-left: 12px; }
+
+/* --- composer --- */
+.compose-pill { padding: 3px; border-radius: 21px; }
+.compose-pill entry, .search-glass {
+  background: none;
+  box-shadow: none;
+  outline: none;
+  min-height: 34px;
+}
+.compose-pill entry { padding: 0 6px 0 12px; }
+.search-glass.glass {
+  background-color: var(--im-glass);
+  background-image: linear-gradient(to bottom, var(--im-shine), transparent 45%);
+  border: 1px solid var(--im-edge);
+  box-shadow: 0 4px 18px var(--im-shadow);
+  min-height: 38px;
+  padding: 0 14px;
+}
+button.send {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  margin: 1px;
+  background-color: var(--im-blue);
+  color: #ffffff;
+  opacity: 0;
+  transform: scale(0.3);
+  transition: transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 140ms ease-out;
+}
+button.send.armed { opacity: 1; transform: none; }
+button.send.armed:active { transform: scale(0.85); }
+.reply-banner { border-left: none; border-radius: 16px; padding: 6px 6px 6px 14px; }
+
+/* --- motion --- */
+/* Sent: rises out of the composer. */
+.msg-out { transform-origin: bottom right; animation: msg-out 420ms cubic-bezier(0.22, 1.28, 0.36, 1); }
+@keyframes msg-out {
+  from { opacity: 0.2; transform: translateY(46px) scale(0.94); }
+  to { opacity: 1; transform: none; }
+}
+/* Received: grows out of the corner it is spoken from. */
+.msg-in { transform-origin: bottom left; animation: msg-in 380ms cubic-bezier(0.3, 1.4, 0.5, 1); }
+@keyframes msg-in {
+  from { opacity: 0; transform: translateY(12px) scale(0.6); }
+  to { opacity: 1; transform: none; }
+}
+.pop-in { animation: pop-in 420ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+@keyframes pop-in {
+  from { opacity: 0; transform: scale(0.3); }
+  to { opacity: 1; transform: none; }
+}
+/* Two of the same, so that switching from one to the other starts it again. */
+.chat-enter-a { animation: chat-enter-a 240ms ease-out; }
+.chat-enter-b { animation: chat-enter-b 240ms ease-out; }
+@keyframes chat-enter-a { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes chat-enter-b { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+
+/* --- sound --- */
+button.mic { min-width: 32px; min-height: 32px; padding: 0; margin: 1px; color: var(--im-dim); transition: opacity 140ms ease-out; }
+.audio scale { padding: 4px 6px; }
+.audio button, .bubble-out.audio label { color: inherit; }
+.transcript { color: var(--im-dim); font-style: italic; margin: 1px 12px 3px 12px; }
+button.transcribe { min-height: 20px; padding: 1px 10px; margin: 0 4px; color: var(--im-dim); }
+.recording { color: #ff453a; font-weight: 600; }
+.captions { color: #ffffff; font-size: 18px; font-weight: 600; }
+box.glass > button.send { background-color: var(--im-blue); min-width: 32px; min-height: 32px; margin: 1px; }
+box.glass > button.stop { background-color: #ff453a; color: #ffffff; min-width: 32px; min-height: 32px; margin: 1px; }
+box.glass > button.send:disabled { opacity: 0.4; }
+
+/* Texts are green, down to the button that sends them. */
+.sms button.send, .sms box.glass > button.send { background-color: #2bb84c; }
+menubutton.glass.filtering > button { background-color: var(--im-blue); color: #ffffff; }
+
+/* Media controls, and transcripts that follow the sound. */
+.video-controls { background-color: rgba(30, 30, 32, 0.85); color: #ffffff; border-radius: 999px; padding: 4px 10px; }
+.video-controls button { color: inherit; }
+.video-controls scale { padding: 4px 6px; }
+menubutton.speed > button { min-width: 38px; min-height: 26px; padding: 0 4px; font-size: 12px; font-weight: 600; }
+.speed-menu button.chosen { font-weight: 700; background-color: var(--im-selected); }
+.transcript link { color: inherit; text-decoration: none; }
+.transcript link:hover { text-decoration: underline; }
+.link-preview-desc, .link-preview-host { font-weight: normal; }
+.bubble-out link { color: inherit; }
+
+/* --- chat backgrounds --- */
+/* Softened by the page's own colour, so that bubbles stand out. */
+.wall { opacity: 0.8; }
+.on-wall .top-bar { background-image: linear-gradient(to bottom, alpha(var(--im-page), 0.6), transparent); }
+.on-wall .bottom-bar { background-image: linear-gradient(to top, alpha(var(--im-page), 0.5), transparent); }
+.on-wall .dim-label, .on-wall .sender-name, .on-wall .transcript, .on-wall button.transcribe {
+  color: var(--im-text);
+  opacity: 0.9;
+  text-shadow: 0 0 4px var(--im-page), 0 1px 2px var(--im-page);
+}
+.on-wall .link-preview { background-color: var(--im-in); }
+.wall-tile { border-radius: 14px; border: 1px solid var(--im-hairline); background-color: var(--im-page); }
+.wall-tile image { color: #ffffff; -gtk-icon-shadow: 0 1px 4px #000000; }
+button.chosen .wall-tile { border: 2px solid var(--im-blue); }
+
+/* A video in its own window: only the video shows. */
+window.floating-video { background: transparent; box-shadow: none; }
+.floating-video picture { border-radius: 12px; }
+.floating-video .captions { font-size: 14px; }
+.floating-video .video-controls { padding: 2px 4px; }
+popover.beside-video > contents { background: none; border: none; box-shadow: none; padding: 6px; }

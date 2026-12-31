@@ -8,9 +8,12 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use rustpush::cloud_messages::{
-    CloudChat, CloudMessage, MessageFlags, cloudmessagesp::MessageProto,
+    CloudChat, CloudMessage, MessageFlags, CloudMessageType,
 };
-use crate::store::{ChatRef, IncomingMessage, Ingest, Receipt, Store, Tapback};
+use crate::store::{
+    reaction_code, split_reaction_target, CLOUD_STICKER, EMOJI_REACTION, STICKER_REACTION,
+};
+use crate::store::{AttachmentRecord, CloudAttachmentMeta, ChatRef, IncomingMessage, Ingest, Receipt, Store, Tapback, UNKNOWN_GROUP};
 use async_trait::async_trait;
 use rustpush::PushError;
 
@@ -39,11 +42,25 @@ pub fn parse_reply_target(raw: &str) -> Option<(String, String)> {
     Some((guid.to_owned(), pieces.join(":")))
 }
 
+/// Apple's record number for a kind of message, for the log.
+fn message_kind(message: &CloudMessageType) -> i64 {
+    match message {
+        CloudMessageType::Message { reaction: false, .. } => 1,
+        CloudMessageType::Message { reaction: true, .. } => 2,
+        CloudMessageType::GroupTitleChange { .. } => 3,
+        CloudMessageType::LocationShareStatusChange { .. } => 4,
+        CloudMessageType::MessageAction { .. } => 5,
+        CloudMessageType::ParticipantChange { .. } => 6,
+        CloudMessageType::GroupAction { .. } => 7,
+        CloudMessageType::Unknown => 0,
+    }
+}
+
 /// Translate a CloudKit [`CloudMessage`] record into the app's internal [`Ingest`].
 ///
 /// Returns one of:
 /// * `Ingest::Tapback` – when the protobuf carries a tapback reaction code
-///   (2000..=2005 or 3000..=3005) and a target GUID.
+///   (see [`reaction_code`]) and a target GUID.
 /// * `Ingest::Message` – when the protobuf has a `text` field.
 /// * `Ingest::MessageSpam` – when Apple flagged the record as spam; the sync
 ///   hides it (and removes any stored copy) instead of storing it.
@@ -60,7 +77,10 @@ pub fn cloud_message_to_ingest(
     if cm.flags.contains(MessageFlags::IS_SPAM) {
         return Ingest::MessageSpam { guid: cm.guid };
     }
-    let proto: &MessageProto = &cm.msg_proto;
+    // Renames, joins, leaves and other events carry no text to store.
+    let CloudMessageType::Message { proto, proto2, proto4, .. } = &cm.message else {
+        return Ingest::Ignored("cloud_message: not a message");
+    };
     let from_me = is_from_me(&cm.flags, &cm.sender, my_handles);
     // Apple stores handles bare ("+12345", "alice@example.com"); the push
     // path and the contact matcher use IDS URIs. An empty sender is how
@@ -75,29 +95,51 @@ pub fn cloud_message_to_ingest(
     );
 
     // --- Tapback? ---
-    if let Some(target_guid) = &proto.associated_message_guid {
-        if proto
-            .associated_message_type
-            .is_some_and(|t| (2000..=2005).contains(&t) || (3000..=3005).contains(&t))
-        {
+    if let Some(target) = &proto.associated_message_guid {
+        let code = proto.associated_message_type.unwrap_or(0) as i64;
+        if let Some((index, _)) = reaction_code(code) {
+            let (associated_guid, associated_part) = split_reaction_target(target);
+            let detail = match index {
+                EMOJI_REACTION => proto4.as_ref().and_then(|p| p.associated_message_emoji.clone()),
+                STICKER_REACTION => proto
+                    .attributed_body
+                    .as_deref()
+                    .and_then(|body| attachment_guids(body).into_iter().next())
+                    .map(|guid| format!("{CLOUD_STICKER}{guid}")),
+                _ => None,
+            };
             return Ingest::Tapback(Tapback {
                 guid: cm.guid,
                 chat,
                 sender,
                 is_from_me: from_me,
                 date: apple_time_to_unix_ms(cm.time),
-                associated_guid: target_guid.clone(),
-                associated_type: proto.associated_message_type.unwrap_or(0) as i64,
-                associated_part: None,
+                associated_guid,
+                associated_type: code,
+                associated_part,
+                detail,
             });
         }
     }
 
     // --- Plain message? ---
-    if let Some(ref text) = proto.text {
+    let attachments: Vec<AttachmentRecord> = proto
+        .attributed_body
+        .as_deref()
+        .map(attachment_guids)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, guid)| AttachmentRecord {
+            guid: Some(guid),
+            part_index: Some(i as i64),
+            ..Default::default()
+        })
+        .collect();
+    let text = proto.text.clone().or_else(|| (!attachments.is_empty()).then(|| "\u{fffc}".to_string()));
+    if let Some(text) = text {
         // An inline reply names the message it answers here.
-        let reply = cm
-            .msg_proto_2
+        let reply = proto2
             .as_ref()
             .and_then(|p| p.reply.as_deref())
             .and_then(parse_reply_target);
@@ -110,7 +152,7 @@ pub fn cloud_message_to_ingest(
             chat,
             sender,
             is_from_me: from_me,
-            text: Some(text.clone()),
+            text: Some(text),
             subject: proto.subject.clone(),
             service: Some(cm.service),
             date: apple_time_to_unix_ms(cm.time),
@@ -118,13 +160,111 @@ pub fn cloud_message_to_ingest(
             reply_to_guid,
             reply_part,
             item_type: 0,
-            attachments: Vec::new(),
+            attachments,
             pending: false,
         });
     }
 
     // --- Unsupported record type ---
     Ingest::Ignored("cloud_message: no text and not a tapback")
+}
+
+/// The attachments a message holds, in order, from its attributed text (an
+/// archived `NSAttributedString`). Each is named by a GUID string under a key
+/// that is spelled out once; the strings are read straight from the archive,
+/// whose full decoder gives up on anything unusual.
+fn attachment_guids(body: &[u8]) -> Vec<String> {
+    static GUID: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+        regex::bytes::Regex::new(
+            r"(?-u)(?:at_[0-9]+_)?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
+        )
+        .unwrap()
+    });
+    const KEY: &[u8] = b"__kIMFileTransferGUIDAttributeName";
+    let Some(at) = body.windows(KEY.len()).position(|w| w == KEY) else {
+        return Vec::new();
+    };
+    let mut guids: Vec<String> = Vec::new();
+    for m in GUID.find_iter(&body[at..]) {
+        let guid = String::from_utf8_lossy(m.as_bytes()).into_owned();
+        if !guids.contains(&guid) {
+            guids.push(guid);
+        }
+    }
+    guids
+}
+
+/// What to remember of an attachment record; `None` for the hidden ones that
+/// carry a link preview's data.
+pub fn cloud_attachment_meta(
+    record_id: &str,
+    a: &rustpush::cloud_messages::AttachmentMeta,
+) -> Option<CloudAttachmentMeta> {
+    let base = |p: &String| p.rsplit('/').next().unwrap_or(p).to_string();
+    let name = a.transfer_name.clone().or_else(|| a.filename.as_ref().map(base)).filter(|n| !n.is_empty());
+    if a.guid.is_empty() || a.hide_attachment || name.as_ref().is_some_and(|n| n.ends_with(".pluginPayloadAttachment")) {
+        return None;
+    }
+    let mime = a.mime_type.clone().filter(|m| !m.is_empty()).or_else(|| {
+        let (guess, _) = gio::content_type_guess(name.as_deref(), None::<&[u8]>);
+        gio::content_type_get_mime_type(&guess).map(|m| m.to_string())
+    });
+    Some(CloudAttachmentMeta {
+        guid: a.guid.clone(),
+        record_id: record_id.to_string(),
+        mime,
+        name,
+        total_bytes: (a.total_bytes > 0).then_some(a.total_bytes),
+    })
+}
+
+/// Walk the attachment zone from the saved token. Only names, types and sizes
+/// are read; files are downloaded when looked at. Returns the number of
+/// attachments recorded.
+pub async fn sync_attachments_with_cursor(
+    syncer: &dyn CloudKitSync,
+    store: &Store,
+    cursor: &mut SyncCursor,
+    mut on_page: impl FnMut(&SyncCursor),
+) -> Result<usize, PushError> {
+    let mut token = cursor.attachments_token.as_ref().map(|d| d.as_ref().to_vec());
+    let mut restarted = false;
+    let mut count = 0;
+    for _ in 0..MAX_CURSOR_PAGES {
+        let (next, page, status) = match syncer.fetch_attachment_changes(token.clone()).await {
+            Ok(t) => t,
+            Err(e) if is_change_token_expired(&e) && !restarted => {
+                restarted = true;
+                token = None;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let mut metas = Vec::new();
+        let mut deleted = Vec::new();
+        for (record_id, record) in page {
+            match record {
+                Some(meta) => metas.extend(cloud_attachment_meta(&record_id, &meta)),
+                None => deleted.push(record_id),
+            }
+        }
+        count += metas.len();
+        if let Err(e) = store.put_cloud_attachments(metas, deleted).await {
+            // Keep the old token, so this page is read again next time.
+            log::warn!("cannot store attachment details: {e:#}");
+            break;
+        }
+        let same = token.as_ref() == Some(&next);
+        if !next.is_empty() {
+            cursor.attachments_token = Some(plist::Data::new(next.clone()));
+            on_page(cursor);
+        }
+        if status == 3 || next.is_empty() || same {
+            break;
+        }
+        token = Some(next);
+    }
+    Ok(count)
 }
 
 /// Whether a message is "from me", based on the [`MessageFlags::IS_FROM_ME`] flag
@@ -283,17 +423,33 @@ fn chat_ref_for(
                 .iter()
                 .filter_map(|p| normalize_handle(&p.uri)),
         );
-        participants.extend(normalize_handle(&cloud_chat.last_addressed_handle));
         display_name = cloud_chat.display_name.clone().filter(|n| !n.is_empty());
+        if !participants.is_empty() {
+            // The record is the whole membership. Adding this message's
+            // sender would split off a group they have since left.
+            participants.extend(
+                normalize_handle(&cloud_chat.last_addressed_handle)
+                    .or_else(|| normalize_handle(destination_caller_id)),
+            );
+            participants.sort();
+            participants.dedup();
+            return ChatRef { participants, display_name, service: Some(service.to_string()) };
+        }
     } else {
         match parse_chat_id(chat_id) {
             Some((_, "-", other)) => participants.extend(normalize_handle(other)),
             Some((_, _, group)) => {
                 // A group we have no metadata for: key it by its own id so
                 // two unknown groups never merge into one bucket.
-                participants.push(format!("unknown-group:{group}"));
+                participants.push(format!("{UNKNOWN_GROUP}{}", group.to_lowercase()));
             }
-            None => {}
+            // RCS groups come with a bare id and often no chat record. Filed
+            // under the sender they would show up in that person's 1:1.
+            None if chat_id.is_empty() => {}
+            None if matches!(identifier_shape(chat_id).as_str(), "phone" | "email") => {
+                participants.extend(normalize_handle(chat_id));
+            }
+            None => participants.push(format!("{UNKNOWN_GROUP}{}", chat_id.to_lowercase())),
         }
     }
     // Our side of the conversation, then whoever sent it (the other party
@@ -364,7 +520,7 @@ pub async fn process_sync_page(
         // say). Without this, every synced conversation whose last word was
         // theirs would show as unread here.
         let read_elsewhere = cm.flags.contains(MessageFlags::IS_READ);
-        let msg_type = cm.r#type;
+        let msg_type = crate::sync::message_kind(&cm.message);
         let ingest = cloud_message_to_ingest(cm, my_handles, chat_map);
         let is_spam = matches!(ingest, Ingest::MessageSpam { .. });
         let read_receipt = match &ingest {
@@ -487,6 +643,17 @@ pub trait CloudKitSync: Send + Sync {
         _continuation_token: Option<Vec<u8>>,
     ) -> Result<(Vec<u8>, std::collections::HashMap<String, Option<CloudChat>>, i32), PushError> {
         Err(PushError::ResourcePanic("incremental chat fetch not supported".into()))
+    }
+
+    /// Oldest-to-newest page of the attachment zone, without the files.
+    async fn fetch_attachment_changes(
+        &self,
+        _continuation_token: Option<Vec<u8>>,
+    ) -> Result<
+        (Vec<u8>, std::collections::HashMap<String, Option<rustpush::cloud_messages::AttachmentMeta>>, i32),
+        PushError,
+    > {
+        Ok((Vec::new(), std::collections::HashMap::new(), 3))
     }
 }
 
@@ -884,6 +1051,8 @@ pub struct BubblesConfig {
     /// Base URL of the anisette-v3 server to use instead of the built-in
     /// default (e.g. `http://studio:6969`). Empty uses the default.
     pub anisette_url: String,
+    /// The address of ours to send from. Empty: whichever a chat last used.
+    pub send_from: String,
 }
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -951,6 +1120,7 @@ impl BubblesConfig {
             sync_existing_chats_only: false,
             import_history: HistoryWindow::DEFAULT,
             anisette_url: String::new(),
+            send_from: String::new(),
         }
     }
 }
@@ -981,6 +1151,7 @@ pub fn read_config(path: &Path) -> BubblesConfig {
                     }
                 }
                 "anisette_url" => config.anisette_url = value.to_string(),
+                "send_from" => config.send_from = value.to_string(),
                 // Other keys are ignored (forward-compat).
                 _ => {}
             }
@@ -993,11 +1164,12 @@ pub fn read_config(path: &Path) -> BubblesConfig {
 /// Write the config to `path`. Overwrites existing file.
 pub fn write_config(path: &Path, config: &BubblesConfig) -> io::Result<()> {
     let contents = format!(
-        "cloud_sync_enabled={}\nsync_existing_chats_only={}\nimport_history={}\nanisette_url={}\n",
+        "cloud_sync_enabled={}\nsync_existing_chats_only={}\nimport_history={}\nanisette_url={}\nsend_from={}\n",
         config.cloud_sync_enabled,
         config.sync_existing_chats_only,
         config.import_history.to_config(),
-        config.anisette_url
+        config.anisette_url,
+        config.send_from
     );
     fs::write(path, contents)
 }
@@ -1055,13 +1227,20 @@ pub fn manual_sync_cutoff_ms(now_ms: i64) -> i64 {
     now_ms.saturating_sub(FORTY_EIGHT_HOURS_MS)
 }
 
+/// Test records are written the way iCloud stores them, then decoded.
+#[cfg(test)]
+fn packed<P: prost::Message>(proto: P) -> rustpush::cloud_messages::GZipWrapper<Vec<u8>> {
+    use prost::Message as _;
+    rustpush::cloud_messages::GZipWrapper(proto.encode_to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::time::{SystemTime, UNIX_EPOCH};
     use rustpush::cloud_messages::{
-        CloudMessage, GZipWrapper, MessageFlags,
+        CloudMessage, CloudMessageType, MessageFlags, RemoteCloudMessage,
         cloudmessagesp::MessageProto,
     };
     use crate::store::{Ingest, IncomingMessage, Tapback, ChatRef, Store};
@@ -1106,16 +1285,16 @@ mod tests {
         // `chat_ref_for` must return a ChatRef built from CloudChat metadata,
         // not from the raw compound `chat_id`.
         // -------------------------------------------------------------------
-        let cm_good = CloudMessage {
+        let cm_good = CloudMessage::from(RemoteCloudMessage {
             utm: None,
-            r#type: 0,
+            r#type: 1,
             error: 0,
             chat_id: chat_id.to_string(),
             sender: "alice@example.com".to_string(),
             time: 0,
             msg_proto_2: None,
             destination_caller_id: String::new(),
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("hi from cloud".to_string()),
                 ..Default::default()
             }),
@@ -1124,7 +1303,7 @@ mod tests {
             msg_proto_3: None,
             service: "iMessage".to_string(),
             msg_proto_4: None,
-        };
+        });
 
         let result = cloud_message_to_ingest(
             cm_good,
@@ -1192,16 +1371,16 @@ mod tests {
         // -------------------------------------------------------------------
         let empty_chat_map: HashMap<String, CloudChat> = HashMap::new();
 
-        let cm_fallback = CloudMessage {
+        let cm_fallback = CloudMessage::from(RemoteCloudMessage {
             utm: None,
-            r#type: 0,
+            r#type: 1,
             error: 0,
             chat_id: chat_id.to_string(),
             sender: "stranger@example.com".to_string(),
             time: 0,
             msg_proto_2: None,
             destination_caller_id: String::new(),
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("hi stranger".to_string()),
                 ..Default::default()
             }),
@@ -1210,7 +1389,7 @@ mod tests {
             msg_proto_3: None,
             service: "iMessage".to_string(),
             msg_proto_4: None,
-        };
+        });
 
         let result_fb = cloud_message_to_ingest(
             cm_fallback,
@@ -1306,16 +1485,16 @@ mod tests {
         let cloud_time_ns: i64 = 100_000_000_000_000_000;
         let expected_date_ms = apple_time_to_unix_ms(cloud_time_ns);
 
-        let cm_merge = CloudMessage {
+        let cm_merge = CloudMessage::from(RemoteCloudMessage {
             utm: None,
-            r#type: 0,
+            r#type: 1,
             error: 0,
             chat_id: "iMessage;-;+12345".to_string(),
             sender: my_handle.clone(),
             time: cloud_time_ns,
             msg_proto_2: None,
             destination_caller_id: other_handle.clone(),
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("from me to you, synced from cloud".to_string()),
                 ..Default::default()
             }),
@@ -1324,7 +1503,7 @@ mod tests {
             msg_proto_3: None,
             service: "iMessage".to_string(),
             msg_proto_4: None,
-        };
+        });
 
         let empty_chat_map: HashMap<String, rustpush::cloud_messages::CloudChat> =
             HashMap::new();
@@ -1434,16 +1613,16 @@ mod tests {
         // --- 5. INVERSE: a CloudKit message for a DIFFERENT participant must
         //        create its own chat rather than being merged into the existing
         //        one. ---
-        let cm_diff = CloudMessage {
+        let cm_diff = CloudMessage::from(RemoteCloudMessage {
             utm: None,
-            r#type: 0,
+            r#type: 1,
             error: 0,
             chat_id: "iMessage;-;+99999".to_string(),
             sender: "mailto:alice@example.com".to_string(),
             time: 200_000_000_000_000_000,
             msg_proto_2: None,
             destination_caller_id: String::new(),
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("hello from alice".to_string()),
                 ..Default::default()
             }),
@@ -1452,7 +1631,7 @@ mod tests {
             msg_proto_3: None,
             service: "iMessage".to_string(),
             msg_proto_4: None,
-        };
+        });
         let ingest_diff = cloud_message_to_ingest(cm_diff, &my_handles, &empty_chat_map);
         store.apply(ingest_diff).await.unwrap();
 
@@ -1517,19 +1696,20 @@ mod tests {
     // 2. Basic message translation
     #[test]
     fn test_basic_message_translation() {
-        let cm = CloudMessage {
+        let cm = CloudMessage::from(RemoteCloudMessage {
+            r#type: 1,
             guid: "test-guid-1".into(),
             sender: "friend@example.com".into(),
             chat_id: "chat-abc".into(),
             service: "iMessage".into(),
             time: 0,
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("hello world".into()),
                 ..Default::default()
             }),
             flags: MessageFlags::IS_FINISHED,
             ..Default::default()
-        };
+        });
 
         let result = cloud_message_to_ingest(
             cm,
@@ -1569,19 +1749,20 @@ mod tests {
     // 3. is_from_me via my_handles match
     #[test]
     fn test_is_from_me_via_handles() {
-        let cm = CloudMessage {
+        let cm = CloudMessage::from(RemoteCloudMessage {
+            r#type: 1,
             guid: "test-guid-2".into(),
             sender: "me@example.com".into(),
             chat_id: "chat-abc".into(),
             service: "iMessage".into(),
             time: 0,
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("hello world".into()),
                 ..Default::default()
             }),
             flags: MessageFlags::IS_FINISHED,
             ..Default::default()
-        };
+        });
 
         let result = cloud_message_to_ingest(
             cm,
@@ -1608,19 +1789,20 @@ mod tests {
     // 4. is_from_me via IS_FROM_ME flag
     #[test]
     fn test_is_from_me_via_flag() {
-        let cm = CloudMessage {
+        let cm = CloudMessage::from(RemoteCloudMessage {
+            r#type: 1,
             guid: "test-guid-3".into(),
             sender: "anyone@example.com".into(),
             chat_id: "chat-abc".into(),
             service: "iMessage".into(),
             time: 0,
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("hello world".into()),
                 ..Default::default()
             }),
             flags: MessageFlags::IS_FINISHED | MessageFlags::IS_FROM_ME,
             ..Default::default()
-        };
+        });
 
         let result = cloud_message_to_ingest(
             cm,
@@ -1647,13 +1829,14 @@ mod tests {
     // 5. Tapback detection
     #[test]
     fn test_tapback_detection() {
-        let cm = CloudMessage {
+        let cm = CloudMessage::from(RemoteCloudMessage {
+            r#type: 1,
             guid: "tapback-guid".into(),
             sender: "friend@example.com".into(),
             chat_id: "chat-abc".into(),
             service: "iMessage".into(),
             time: 0,
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: None,
                 associated_message_type: Some(2002),
                 associated_message_guid: Some("target-guid".into()),
@@ -1661,7 +1844,7 @@ mod tests {
             }),
             flags: MessageFlags::IS_FINISHED,
             ..Default::default()
-        };
+        });
 
         let result = cloud_message_to_ingest(
             cm,
@@ -1674,6 +1857,7 @@ mod tests {
                 assert_eq!(tb.associated_guid, "target-guid");
                 assert_eq!(tb.associated_type, 2002);
                 assert_eq!(tb.guid, "tapback-guid");
+                assert_eq!(tb.detail, None);
             }
             other => {
                 panic!(
@@ -1684,22 +1868,52 @@ mod tests {
         }
     }
 
+    // Emoji reactions carry the emoji and name the target's part.
+    #[test]
+    fn test_emoji_tapback() {
+        let cm = CloudMessage::from(RemoteCloudMessage {
+            r#type: 2,
+            guid: "emoji-guid".into(),
+            sender: "friend@example.com".into(),
+            chat_id: "chat-abc".into(),
+            service: "iMessage".into(),
+            msg_proto: packed(MessageProto {
+                text: Some("Reacted 🎉 to “Hi”".into()),
+                associated_message_type: Some(2006),
+                associated_message_guid: Some("p:1/TARGET".into()),
+                ..Default::default()
+            }),
+            msg_proto_4: Some(packed(rustpush::cloud_messages::cloudmessagesp::MessageProto4 {
+                associated_message_emoji: Some("🎉".into()),
+                ..Default::default()
+            })),
+            flags: MessageFlags::IS_FINISHED,
+            ..Default::default()
+        });
+        let Ingest::Tapback(t) = cloud_message_to_ingest(cm, &[], &HashMap::new()) else {
+            panic!("an emoji reaction is a tapback");
+        };
+        assert_eq!((t.associated_guid.as_str(), t.associated_part.as_deref()), ("TARGET", Some("1")));
+        assert_eq!((t.associated_type, t.detail.as_deref()), (2006, Some("🎉")));
+    }
+
     // 5b. Spam record => hidden, not a message
     #[test]
     fn test_spam_record_is_hidden() {
-        let cm = CloudMessage {
+        let cm = CloudMessage::from(RemoteCloudMessage {
+            r#type: 1,
             guid: "spam-guid".into(),
             sender: "friend@example.com".into(),
             chat_id: "chat-abc".into(),
             service: "iMessage".into(),
             time: 0,
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("buy now".into()),
                 ..Default::default()
             }),
             flags: MessageFlags::IS_FINISHED | MessageFlags::IS_SPAM,
             ..Default::default()
-        };
+        });
 
         let result = cloud_message_to_ingest(
             cm,
@@ -1714,15 +1928,66 @@ mod tests {
     }
 
     // 6. Non-tapback, non-message record => ignored
+    /// A message body the way Apple archives it: a photo, then text, then a PDF.
+    fn body_with_attachments(guids: &[&str]) -> Vec<u8> {
+        use rustpush::{coder_encode_flattened, NSAttributedString, NSDictionaryTypedCoder, NSString};
+        let mut ranges = Vec::new();
+        for guid in guids {
+            let dict = NSDictionaryTypedCoder(HashMap::from([(
+                "__kIMFileTransferGUIDAttributeName".to_string(),
+                NSString(guid.to_string()).encode(),
+            )]));
+            ranges.push((1, dict));
+        }
+        let text = "\u{fffc}".repeat(guids.len());
+        coder_encode_flattened(&[NSAttributedString { text, ranges }.encode()])
+    }
+
+    #[test]
+    fn attachments_are_read_from_the_attributed_text() {
+        let guids = ["at_0_0A1B2C3D-0000-4000-8000-00000000000A", "5E6F7A8B-0000-4000-8000-00000000000B"];
+        assert_eq!(super::attachment_guids(&body_with_attachments(&guids)), guids);
+        // An id in the text itself is not an attachment.
+        assert!(super::attachment_guids(b"streamtyped 5E6F7A8B-0000-4000-8000-00000000000B").is_empty());
+    }
+
+    #[test]
+    fn a_photo_without_text_is_still_a_message() {
+        let guid = "at_0_0A1B2C3D-0000-4000-8000-00000000000A";
+        let mut cm = make_cm("G", "+15550001111", "x", 0);
+        if let CloudMessageType::Message { proto, .. } = &mut cm.message {
+            proto.text = None;
+            proto.attributed_body = Some(body_with_attachments(&[guid]));
+        }
+        let Ingest::Message(m) = cloud_message_to_ingest(cm, &[], &HashMap::new()) else { panic!("not a message") };
+        assert_eq!(m.attachments[0].guid.as_deref(), Some(guid));
+    }
+
+    #[test]
+    fn attachment_details_skip_what_is_not_a_file() {
+        let meta = |name: &str, hide| rustpush::cloud_messages::AttachmentMeta {
+            guid: "g".into(),
+            transfer_name: Some(name.into()),
+            hide_attachment: hide,
+            total_bytes: 12,
+            ..Default::default()
+        };
+        let got = super::cloud_attachment_meta("rec", &meta("Lease.pdf", false)).unwrap();
+        assert_eq!((got.mime.as_deref(), got.total_bytes), (Some("application/pdf"), Some(12)));
+        assert!(super::cloud_attachment_meta("rec", &meta("x.pluginPayloadAttachment", false)).is_none());
+        assert!(super::cloud_attachment_meta("rec", &meta("a.jpg", true)).is_none());
+    }
+
     #[test]
     fn test_ignored_record() {
-        let cm = CloudMessage {
+        let cm = CloudMessage::from(RemoteCloudMessage {
+            r#type: 1,
             guid: "ignored-guid".into(),
             sender: "friend@example.com".into(),
             chat_id: "chat-abc".into(),
             service: "iMessage".into(),
             time: 0,
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: None,
                 associated_message_type: None,
                 associated_message_guid: None,
@@ -1730,7 +1995,7 @@ mod tests {
             }),
             flags: MessageFlags::IS_FINISHED,
             ..Default::default()
-        };
+        });
 
         let result = cloud_message_to_ingest(
             cm,
@@ -1753,17 +2018,59 @@ mod tests {
     // process_sync_page tests  (unchanged — waiting for the production function)
     // ---------------------------------------------------------------------------
 
+    fn group_chat(gid: &str, people: &[&str]) -> CloudChat {
+        CloudChat {
+            style: 43,
+            group_id: gid.into(),
+            participants: people
+                .iter()
+                .map(|p| rustpush::cloud_messages::CloudParticipant { uri: p.to_string() })
+                .collect(),
+            last_addressed_handle: "+15550000".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Everyone's messages in a group land in one chat: the sender having
+    /// left, or our own address differing, doesn't split it.
+    #[test]
+    fn a_group_is_its_record_whoever_writes() {
+        let gid = "0A1B2C3D-0000-4000-8000-000000000001";
+        let map = HashMap::from([(gid.to_string(), group_chat(gid, &["+15551111", "+15552222"]))]);
+        let key = |sender: &str, to: &str| chat_ref_for(&gid.to_lowercase(), "iMessage", &map, sender, to).key();
+        let expected = key("+15551111", "+15550000");
+        assert_eq!(expected, "tel:+15550000;tel:+15551111;tel:+15552222");
+        assert_eq!(key("+15559999", "+15550000"), expected, "former member");
+        assert_eq!(key("", "me@example.com"), expected, "sent by us from another address");
+    }
+
+    /// RCS groups have no chat record; they must not end up in the sender's 1:1.
+    #[test]
+    fn a_group_without_a_record_keeps_to_itself() {
+        let map = HashMap::new();
+        let id = "AB".repeat(36);
+        let a = chat_ref_for(&id, "RCS", &map, "+15551111", "+15550000");
+        let b = chat_ref_for(&id, "RCS", &map, "+15552222", "+15550000");
+        assert_eq!(a.key(), b.key());
+        assert!(a.is_group());
+        let direct = chat_ref_for("", "SMS", &map, "+15551111", "+15550000");
+        assert!(!direct.is_group());
+        assert_ne!(a.key(), direct.key());
+        let bare = chat_ref_for("+15551111", "SMS", &map, "", "+15550000");
+        assert_eq!(bare.key(), direct.key());
+    }
+
     fn make_cm(guid: &str, sender: &str, text: &str, time_ns: i64) -> CloudMessage {
-        CloudMessage {
+        CloudMessage::from(RemoteCloudMessage {
             utm: None,
-            r#type: 0,
+            r#type: 1,
             error: 0,
             chat_id: format!("chat-{guid}"),
             sender: sender.to_string(),
             time: time_ns,
             msg_proto_2: None,
             destination_caller_id: String::new(),
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some(text.to_string()),
                 ..Default::default()
             }),
@@ -1772,7 +2079,7 @@ mod tests {
             msg_proto_3: None,
             service: "iMessage".to_string(),
             msg_proto_4: None,
-        }
+        })
     }
 
     fn now_apple_ns() -> i64 {
@@ -1801,9 +2108,11 @@ mod tests {
             cm
         };
         let mut tapback = in_chat("t1", "+15550123", now - hour, true);
-        tapback.msg_proto.text = None;
-        tapback.msg_proto.associated_message_guid = Some("someone-elses".into());
-        tapback.msg_proto.associated_message_type = Some(2000);
+        if let CloudMessageType::Message { proto, .. } = &mut tapback.message {
+            proto.text = None;
+            proto.associated_message_guid = Some("someone-elses".into());
+            proto.associated_message_type = Some(2000);
+        }
 
         let mut page: HashMap<String, CloudMessage> = HashMap::new();
         page.insert("a1".into(), in_chat("a1", "+15550100", now - 2 * hour, true));
@@ -1844,10 +2153,11 @@ mod tests {
         let store = Store::open(tmp.path().join("db.sqlite")).await.unwrap();
         let now = now_apple_ns();
         let mut membership = make_cm("g1", "+15550100", "unused", now);
-        membership.r#type = 1;
-        membership.msg_proto = GZipWrapper(MessageProto::default());
+        membership.message = CloudMessageType::Unknown;
         let mut empty = make_cm("e1", "+15550101", "unused", now);
-        empty.msg_proto.text = None;
+        if let CloudMessageType::Message { proto, .. } = &mut empty.message {
+            proto.text = None;
+        }
 
         let mut page: HashMap<String, CloudMessage> = HashMap::new();
         page.insert("g1".into(), membership);
@@ -2412,9 +2722,11 @@ mod tests {
             sync_existing_chats_only: true,
             import_history: HistoryWindow::DEFAULT,
             anisette_url: "http://studio:6969".to_string(),
+            send_from: "tel:+15555550100".to_string(),
         };
         write_config(&path, &config).unwrap();
         let loaded = read_config(&path);
+        assert_eq!(loaded.send_from, "tel:+15555550100");
         assert!(loaded.cloud_sync_enabled);
         assert!(loaded.sync_existing_chats_only);
         assert_eq!(loaded.anisette_url, "http://studio:6969");
@@ -2735,22 +3047,22 @@ mod chat_mapping_tests {
     use super::*;
     use std::collections::HashMap;
     use rustpush::cloud_messages::{
-        CloudChat, CloudMessage, CloudParticipant, GZipWrapper, MessageFlags,
+        CloudChat, CloudMessage, CloudMessageType, CloudParticipant, MessageFlags, RemoteCloudMessage,
         cloudmessagesp::MessageProto,
     };
     use crate::store::{ChatRef, Ingest};
 
     fn cm(guid: &str, chat_id: &str, sender: &str, dcid: &str, flags: MessageFlags) -> CloudMessage {
-        CloudMessage {
+        CloudMessage::from(RemoteCloudMessage {
             utm: None,
-            r#type: 0,
+            r#type: 1,
             error: 0,
             chat_id: chat_id.to_string(),
             sender: sender.to_string(),
             time: 0,
             msg_proto_2: None,
             destination_caller_id: dcid.to_string(),
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some("hi".to_string()),
                 ..Default::default()
             }),
@@ -2759,7 +3071,7 @@ mod chat_mapping_tests {
             msg_proto_3: None,
             service: "iMessage".to_string(),
             msg_proto_4: None,
-        }
+        })
     }
 
     fn message(ingest: Ingest) -> IncomingMessage {
@@ -2913,9 +3225,12 @@ mod chat_mapping_tests {
     fn synced_reply_keeps_the_message_it_answers() {
         let guid = "1B4E28BA-2FA1-11D2-883F-0016D3CCA427";
         let mut record = cm("g-reply", "iMessage;-;+12345", "+12345", "me@icloud.com", MessageFlags::IS_FINISHED);
-        record.msg_proto_2 = Some(GZipWrapper(rustpush::cloud_messages::cloudmessagesp::MessageProto2 {
+        if let CloudMessageType::Message { proto2, .. } = &mut record.message {
+            *proto2 = Some(rustpush::cloud_messages::cloudmessagesp::MessageProto2 {
             reply: Some(format!("r:0:0:7:{guid}")),
-        }));
+        ..Default::default()
+        });
+        }
         let m = message(cloud_message_to_ingest(record, &[], &HashMap::new()));
         assert_eq!(m.reply_to_guid.as_deref(), Some(guid));
         assert_eq!(m.reply_part.as_deref(), Some("0:0:7"));
@@ -3195,6 +3510,9 @@ pub struct SyncCursor {
     /// before this was recorded.
     #[serde(default)]
     pub scan_version: u32,
+    /// Continuation token for the attachment zone.
+    #[serde(default)]
+    pub attachments_token: Option<plist::Data>,
 }
 
 /// Bumped when the initial scan stores records differently enough that a
@@ -3203,8 +3521,13 @@ pub struct SyncCursor {
 /// sender's 1:1). 2: iCloud's read state applied (before, every synced
 /// incoming message without a later reply showed as unread). 3: inline
 /// replies keep the message they answer (before, it was dropped). 4: records
-/// Apple flagged as spam are hidden (before, they were stored).
-pub const SCAN_VERSION: u32 = 4;
+/// Apple flagged as spam are hidden (before, they were stored). 5: groups
+/// without a chat record keep to themselves (before, they were filed under
+/// the sender's 1:1), and a former member no longer splits a group. 6:
+/// messages keep their attachments (before, they were dropped). 7: emoji and
+/// sticker reactions are reactions (before, they were messages reading
+/// "Reacted 🎉 to …").
+pub const SCAN_VERSION: u32 = 7;
 
 /// The initial scan ran with an older [`SCAN_VERSION`].
 pub fn scan_is_outdated(cursor: &SyncCursor) -> bool {
@@ -3549,7 +3872,7 @@ mod cursor_sync_tests {
     use super::*;
     use std::collections::{HashMap, VecDeque};
     use rustpush::cloud_messages::{
-        CloudChat, CloudMessage, CloudParticipant, GZipWrapper, MessageFlags,
+        CloudChat, CloudMessage, CloudMessageType, CloudParticipant, MessageFlags, RemoteCloudMessage,
         cloudmessagesp::MessageProto,
     };
 
@@ -3607,16 +3930,16 @@ mod cursor_sync_tests {
     }
 
     fn cm(guid: &str, time_ns: i64) -> CloudMessage {
-        CloudMessage {
+        CloudMessage::from(RemoteCloudMessage {
             utm: None,
-            r#type: 0,
+            r#type: 1,
             error: 0,
             chat_id: "iMessage;-;+12345".into(),
             sender: "+12345".into(),
             time: time_ns,
             msg_proto_2: None,
             destination_caller_id: "me@icloud.com".into(),
-            msg_proto: GZipWrapper(MessageProto {
+            msg_proto: packed(MessageProto {
                 text: Some(format!("text of {guid}")),
                 ..Default::default()
             }),
@@ -3625,7 +3948,7 @@ mod cursor_sync_tests {
             msg_proto_3: None,
             service: "iMessage".into(),
             msg_proto_4: None,
-        }
+        })
     }
 
     /// Apple-epoch nanoseconds for "now minus `hours`".
@@ -3669,6 +3992,7 @@ mod cursor_sync_tests {
             account_dsid: None,
             stored_since_ms: None,
             scan_version: 0,
+            attachments_token: None,
         };
         write_cursor(tmp.path(), &cursor).unwrap();
         let back = read_cursor(tmp.path());

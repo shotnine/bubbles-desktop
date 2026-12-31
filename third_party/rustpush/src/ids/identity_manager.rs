@@ -6,16 +6,18 @@ use log::{debug, error, info, warn};
 use openssl::{encrypt::{Decrypter, Encrypter}, hash::{Hasher, MessageDigest}, pkey::PKey, rsa::Padding, sha::sha1, sign::{Signer, Verifier}, symm::{decrypt, encrypt, Cipher}};
 use plist::{Data, Dictionary, Value};
 use serde::{Deserialize, Serialize};
+use srp::groups;
 use tokio::{task::JoinHandle};
 use backon::Retryable;
 use rand::Rng;
 use async_recursion::async_recursion;
 use tokio::select;
 use rand::RngCore;
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 use std::str::FromStr;
 use std::fmt::Debug;
-use crate::{aps::new_aps_id, util::{DebugMutex, DebugRwLock}};
+use crate::{aps::new_aps_id, ids::link::QuickRelayAllocationsResponse, util::{DebugMutex, DebugRwLock}};
 
 use crate::{APSConnectionResource, APSMessage, IDSUser, MessageInst, OSConfig, PushError, aps::{APSConnection, APSInterestToken, get_message}, ids::{MessageBody, user::{IDSError, IDSLookupUser}}, register, util::{Resource, ResourceManager, base64_decode, base64_encode, bin_deserialize, bin_deserialize_sha, bin_serialize, duration_since_epoch, encode_hex, plist_to_bin, plist_to_string, ungzip}};
 
@@ -28,7 +30,7 @@ const REFRESH_MIN: Duration = Duration::from_secs(60);
 use deku::{DekuContainerWrite, DekuUpdate};
 
 #[repr(C)]
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum MessageTarget {
     Token(Vec<u8>),
     Uuid(String),
@@ -43,9 +45,10 @@ struct CachedKeys {
 
 impl CachedKeys {
     fn get_stale_time(&self) -> Duration {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH + Duration::from_millis(self.at_ms))
-            .expect("Time went backwards")
+        UNIX_EPOCH
+            .checked_add(Duration::from_millis(self.at_ms))
+            .and_then(|at| SystemTime::now().duration_since(at).ok())
+            .unwrap_or(Duration::MAX)
     }
 
     fn is_valid(&self) -> bool {
@@ -344,11 +347,12 @@ impl KeyCache {
 }
 
 pub struct IdentityResource {
+    // Always lock the cache first, then the user list, then APS state. Do not take the cache lock while either of the other two is held.
     pub cache: DebugMutex<KeyCache>,
     pub users: DebugRwLock<Vec<IDSUser>>,
     pub identity: IDSNGMIdentity,
     config: Arc<dyn OSConfig>,
-    aps: APSConnection,
+    pub aps: APSConnection,
     query_lock: DebugMutex<()>,
     manager: DebugMutex<Option<Weak<ResourceManager<Self>>>>,
     services: &'static [&'static IDSService],
@@ -359,7 +363,7 @@ pub type IdentityManager = Arc<ResourceManager<IdentityResource>>;
 
 impl Resource for IdentityResource {
 
-    async fn generate(self: &std::sync::Arc<Self>) -> Result<tokio::task::JoinHandle<()>, PushError> {
+    async fn generate(self: &std::sync::Arc<Self>) -> Result<AbortOnDropHandle<()>, PushError> {
         info!("Reregistering now!");
 
         let mut users_lock = self.users.write().await;
@@ -396,7 +400,6 @@ impl Resource for IdentityResource {
         // drop, not downgrade, to process any readers holding cache lock right now
         drop(users_lock);
 
-
         let mut cache_lock = self.cache.lock().await;
         cache_lock.verity(&self.aps, &self.users.read().await, self.services).await;
         drop(cache_lock);
@@ -404,9 +407,9 @@ impl Resource for IdentityResource {
         info!("Successfully reregistered!");
 
         let my_ref = self.clone();
-        Ok(tokio::spawn(async move {
+        Ok(AbortOnDropHandle::new(tokio::spawn(async move {
             my_ref.schedule_rereg().await
-        }))
+        })))
 
     }
 }
@@ -438,12 +441,12 @@ impl IdentityResource {
         });
 
         let task_resource = resource.clone();
-        let cancel = tokio::spawn(async move {
+        let cancel = AbortOnDropHandle::new(tokio::spawn(async move {
             if !needs_refresh {
                 task_resource.schedule_rereg().await
             }
             // return indicates reregister
-        });
+        }));
 
         let resource = ResourceManager::new(
             "Identity",
@@ -467,13 +470,20 @@ impl IdentityResource {
     }
 
     pub async fn get_possible_handles(&self) -> Result<HashSet<String>, PushError> {
-        let users_locked = self.users.read().await;
-        let state = self.aps.state.read().await;
-        let mut possible_handles = HashSet::new();
-        for user in &*users_locked {
-            let data = user.get_handle_data(&*state).await?;
+        // The cache lock must be taken before the user list lock, so finish this fetch and release both locks before updating the cache.
+        let fetched = {
+            let users_locked = self.users.read().await;
+            let state = self.aps.state.read().await;
+            let mut fetched = Vec::new();
+            for user in &*users_locked {
+                fetched.push(user.get_handle_data(&*state).await?);
+            }
+            fetched
+        };
 
-            let mut cache_lock = self.cache.lock().await;
+        let mut possible_handles = HashSet::new();
+        let mut cache_lock = self.cache.lock().await;
+        for data in fetched {
             for handle in data {
                 for (alias, attributes) in handle.aliases {
                     for (service, _) in attributes.allowed_services {
@@ -543,12 +553,11 @@ impl IdentityResource {
         users.iter().find(|user| user.registration["com.apple.madrid"].handles.contains(&handle.to_string())).ok_or(PushError::HandleNotFound(handle.to_string()))
     }
 
-    pub async fn user_by_handle<'t>(&self, service: &str, users: &'t Vec<IDSUser>, mut handle: &str) -> Result<&'t IDSUser, PushError> {
-        let cache_lock = self.cache.lock().await;
-        if let Some(real) = cache_lock.cache.get(service).and_then(|service| service.get(handle)).and_then(|s| s.real_handle.as_ref()) {
-            handle = real.as_str();
-        }
-        Self::user_by_real_handle(users, handle)
+    fn resolve_real_handle(cache: &HashMap<String, HashMap<String, CachedHandle>>, topic: &str, handle: &str) -> String {
+        cache.get(topic)
+            .and_then(|service| service.get(handle))
+            .and_then(|cached| cached.real_handle.clone())
+            .unwrap_or_else(|| handle.to_string())
     }
 
     pub async fn register_pseudonym(&self, services: &[&str], handle: &str, pseud: &str, exp: f64) {
@@ -636,6 +645,44 @@ impl IdentityResource {
         self.manager.lock().await.as_ref().unwrap().upgrade().unwrap().clone()
     }
 
+    pub async fn request_relay_allocations(&self, handle: &str, participants: &[String], group_id: &str) -> Result<QuickRelayAllocationsResponse, PushError> {
+        const TOPIC: &'static str = "com.apple.private.alloy.facetime.multi";
+        self.cache_keys(
+            TOPIC,
+            participants,
+            &handle,
+            false,
+            &QueryOptions { required_for_message: true, result_expected: true }
+        ).await?;
+
+        let targets = self.cache.lock().await.get_participants_targets(&TOPIC, handle, participants);
+        let receiver = self.aps.subscribe().await;
+        let uuid = Uuid::new_v4();
+        self.send_message(TOPIC, IDSSendMessage::quickrelay(handle.to_string(), uuid, IDSQuickRelaySettings {
+            reason: 0, // something along the lines of 'someone joined'
+            group_id: group_id.to_string(),
+            request_type: 3, // allocate relay
+            member_count: participants.len() as u32,
+        }), targets).await?;
+
+        let response: QuickRelayAllocationsResponse = self.aps.wait_for_timeout(receiver, get_message(|payload| {
+            info!("Got relay {:?}", payload);
+            let parsed = match plist::from_value::<QuickRelayAllocationsResponse>(&payload) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    info!("Failed to parse {e}");
+                    return None;
+                }
+            };
+            if parsed.for_id.as_ref() == uuid.as_bytes() { Some(parsed) } else { None }
+        }, &["com.apple.private.alloy.quickrelay"])).await?;
+
+        assert_eq!(&*Uuid::from_str(group_id).unwrap().as_bytes(), response.session_id.as_ref());
+
+        Ok(response)
+    }
+
+    // The caller already holds the cache lock, so the user list and APS state locks taken here come after it.
     pub async fn ensure_private_self(&self, cache_lock: &mut KeyCache, handle: &str, refresh: bool) -> Result<(), PushError> {
         let my_cache = cache_lock.cache.get_mut("com.apple.madrid").unwrap().get_mut(handle).unwrap();
         if my_cache.private_data.len() != 0 && !refresh {
@@ -660,6 +707,7 @@ impl IdentityResource {
     }
 
     pub async fn get_sms_targets(&self, handle: &str, refresh: bool) -> Result<Vec<PrivateDeviceInfo>, PushError> {
+        // Takes the cache lock first. ensure_private_self then takes the user list and APS state locks while it is held.
         let mut cache_lock = self.cache.lock().await;
         self.ensure_private_self(&mut cache_lock, handle, refresh).await?;
         let private_self = &cache_lock.cache["com.apple.madrid"].get(handle).unwrap().private_data;
@@ -673,6 +721,7 @@ impl IdentityResource {
     }
 
     pub async fn token_to_uuid(&self, handle: &str, token: &[u8]) -> Result<String, PushError> {
+        // Takes the cache lock first. ensure_private_self then takes the user list and APS state locks while it is held.
         let mut cache_lock = self.cache.lock().await;
         let private_self = &cache_lock.cache["com.apple.madrid"].get(handle).unwrap().private_data;
         if let Some(found) = private_self.iter().find(|i| i.token == token) {
@@ -702,8 +751,13 @@ impl IdentityResource {
        drop(key_cache);
        for chunk in fetch.chunks(18) {
            debug!("Fetching keys for chunk {:?}", chunk);
+           // Copy the real handle out so the cache lock is released before the user list lock is taken.
+           let real_handle = {
+               let cache_lock = self.cache.lock().await;
+               Self::resolve_real_handle(&cache_lock.cache, topic, handle)
+           };
            let users = self.users.read().await;
-           let results = match self.user_by_handle(topic, &users, handle).await?.query(&*self.config, &self.aps, topic, self.get_main_service(topic), handle, chunk, meta).await {
+           let results = match Self::user_by_real_handle(&users, &real_handle)?.query(&*self.config, &self.aps, topic, self.get_main_service(topic), handle, chunk, meta).await {
                Ok(results) => results,
                Err(err) => {
                    if let PushError::LookupFailed(IDSError(6005)) = err {
@@ -715,6 +769,8 @@ impl IdentityResource {
                    return Err(err)
                }
            };
+           drop(users);
+           // Release the user list lock before taking the cache lock again. The cache lock has to come first.
            debug!("Got keys for {:?}", chunk);
 
            let mut key_cache = self.cache.lock().await;
@@ -836,6 +892,16 @@ impl IdentityResource {
 
         let ident_cache = self.cache.lock().await;
         Ok(ident_cache.get_participants_targets(topic, &handle, &targets))
+    }
+
+    /// How many other devices of the user's take `topic` at `handle`, asking
+    /// Apple when that isn't known yet.
+    pub async fn count_other_devices(&self, topic: &'static str, handle: &str) -> Result<usize, PushError> {
+        let me = [handle.to_string()];
+        self.cache_keys(topic, &me, handle, false, &QueryOptions { required_for_message: true, result_expected: true }).await?;
+        let my_token = self.aps.get_token().await;
+        let targets = self.cache.lock().await.get_participants_targets(topic, handle, &me);
+        Ok(targets.iter().filter(|t| t.delivery_data.push_token != my_token).count())
     }
 
     pub async fn cache_keys(&self, topic: &'static str, participants: &[String], handle: &str, refresh: bool, meta: &QueryOptions) -> Result<(), PushError> {
@@ -1232,5 +1298,79 @@ impl InnerSendJob {
         }
         info!("Sending done! {}", encode_hex(&uuid));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached_handle(real_handle: Option<&str>) -> CachedHandle {
+        CachedHandle {
+            keys: HashMap::new(),
+            env_hash: [0; 20],
+            private_data: Vec::new(),
+            real_handle: real_handle.map(str::to_string),
+            expiry: None,
+        }
+    }
+
+    fn empty_cached_keys(at_ms: u64) -> CachedKeys {
+        CachedKeys {
+            keys: IDSLookupUser {
+                identities: vec![],
+                sender_correlation_identifier: None,
+            },
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn resolve_real_handle_follows_pseudonym() {
+        let mut service = HashMap::new();
+        service.insert("alias".to_string(), cached_handle(Some("real@example.com")));
+        let mut cache = HashMap::new();
+        cache.insert("com.apple.madrid".to_string(), service);
+
+        assert_eq!(
+            IdentityResource::resolve_real_handle(&cache, "com.apple.madrid", "alias"),
+            "real@example.com"
+        );
+    }
+
+    #[test]
+    fn resolve_real_handle_keeps_unmapped_handle() {
+        let cache = HashMap::new();
+        assert_eq!(
+            IdentityResource::resolve_real_handle(&cache, "com.apple.madrid", "tel:+15555550100"),
+            "tel:+15555550100"
+        );
+    }
+
+    #[test]
+    fn cached_keys_backward_clock_forces_refresh_without_panic() {
+        let future_ms = duration_since_epoch().as_millis() as u64 + 60_000;
+        let cached = empty_cached_keys(future_ms);
+        assert_eq!(cached.get_stale_time(), Duration::MAX);
+        assert!(!cached.is_valid());
+        assert!(cached.is_dirty(false));
+        assert!(cached.is_dirty(true));
+    }
+
+    #[test]
+    fn cached_keys_overflow_timestamp_does_not_panic() {
+        let cached = empty_cached_keys(u64::MAX);
+        assert_eq!(cached.get_stale_time(), Duration::MAX);
+        assert!(!cached.is_valid());
+        assert!(cached.is_dirty(false));
+    }
+
+    #[test]
+    fn cached_keys_recent_timestamp_is_valid_and_clean() {
+        let recent_ms = duration_since_epoch().as_millis() as u64;
+        let cached = empty_cached_keys(recent_ms);
+        assert!(cached.is_valid());
+        assert!(!cached.is_dirty(false));
+        assert!(!cached.is_dirty(true));
     }
 }

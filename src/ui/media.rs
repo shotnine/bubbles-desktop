@@ -147,6 +147,12 @@ fn pixbuf_from_rgba(rgba: crate::image::DecodedRgba) -> Option<gtk::gdk_pixbuf::
     ))
 }
 
+pub(super) fn texture_from_rgba(rgba: crate::image::DecodedRgba) -> gtk::gdk::Texture {
+    let bytes = gtk::glib::Bytes::from_owned(rgba.pixels);
+    let (w, h) = (rgba.width as i32, rgba.height as i32);
+    gtk::gdk::MemoryTexture::new(w, h, gtk::gdk::MemoryFormat::R8g8b8a8, &bytes, w as usize * 4).upcast()
+}
+
 fn decode_avatar_pixbuf(bytes: &[u8], max_edge: u32) -> Option<gtk::gdk_pixbuf::Pixbuf> {
     let loader = gtk::gdk_pixbuf::PixbufLoader::new();
     if let Some((w, h)) = crate::image::image_dimensions_from_bytes(bytes) {
@@ -263,6 +269,14 @@ pub(super) fn thumbnail_size(width: i32, height: i32, max_w: f64, max_h: f64) ->
         (width as f64 * scale).round() as i32,
         (height as f64 * scale).round() as i32,
     )
+}
+
+/// The size of a video's preview: its own shape, but a very wide or tall one
+/// is cropped so that it doesn't end up as a strip.
+fn preview_size(width: i32, height: i32, max_w: f64, max_h: f64) -> (i32, i32) {
+    const LEAST: i32 = 130;
+    let (w, h) = thumbnail_size(width, height, max_w, max_h);
+    (w.max(LEAST), h.max(LEAST))
 }
 
 fn cached_thumbnail(path: &str) -> Option<CachedThumbnail> {
@@ -457,21 +471,19 @@ fn image_widget_with_motion(
     });
     pic.add_controller(gesture);
 
-    // Right-click: a menu with Save Image…. Claiming the press keeps the
-    // message row's own right-click menu (reactions, reply) from opening too.
-    let menu_click = gtk::GestureClick::new();
-    menu_click.set_button(gtk::gdk::BUTTON_SECONDARY);
-    menu_click.connect_pressed(|gesture, _, _, _| {
-        gesture.set_state(gtk::EventSequenceState::Claimed);
-    });
+    // Offered by the message's menu; see `reactions::attach_menu`.
+    let actions = gtk::gio::SimpleActionGroup::new();
+    let save = gtk::gio::SimpleAction::new("save", None);
     let path_owned = path.to_string();
     let pic_weak = pic.downgrade();
-    menu_click.connect_released(move |_, _, x, y| {
+    save.connect_activate(move |_, _| {
         if let Some(pic) = pic_weak.upgrade() {
-            show_image_menu(&pic, x, y, &path_owned, &save_name);
+            save_attachment_as(&pic, &path_owned, &save_name);
         }
     });
-    pic.add_controller(menu_click);
+    actions.add_action(&save);
+    pic.insert_action_group("image", Some(&actions));
+    pic.add_css_class("can-save");
 
     let Some(motion_path) = motion_path else {
         return viewport.upcast();
@@ -565,14 +577,17 @@ impl Drop for InlineVideoPlayback {
 /// A video thumbnail widget that decodes a single frame on a background thread
 /// and swaps in the finished texture when ready.  Returns a placeholder with a
 /// centered play-button overlay immediately so the chat opens without blocking.
-pub(super) fn video_widget(path: &str, dimensions: Option<(i32, i32)>) -> gtk::Widget {
+pub(super) fn video_widget(
+    path: &str,
+    dimensions: Option<(i32, i32)>,
+    captions: super::audio::Captions,
+) -> gtk::Widget {
     const CHAT_THUMBNAIL_MAX_EDGE: u32 = 1024;
     const MAX_W: f64 = 260.0;
     const MAX_H: f64 = 340.0;
 
     let pic = gtk::Picture::new();
-    pic.set_size_request(MAX_W as i32, MAX_H as i32);
-    pic.set_content_fit(gtk::ContentFit::Contain);
+    pic.set_content_fit(gtk::ContentFit::Cover);
     pic.set_overflow(gtk::Overflow::Hidden);
     pic.add_css_class("attachment-image");
     pic.set_cursor_from_name(Some("pointer"));
@@ -582,8 +597,16 @@ pub(super) fn video_widget(path: &str, dimensions: Option<(i32, i32)>) -> gtk::W
     play_icon.set_pixel_size(48);
     play_icon.set_can_target(false);
 
+    // As for photos: this decides the size, not the picture's own.
+    let size = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    size.set_size_request(MAX_W as i32, MAX_H as i32);
     let overlay = gtk::Overlay::new();
-    overlay.set_child(Some(&pic));
+    overlay.set_halign(gtk::Align::Start);
+    overlay.set_overflow(gtk::Overflow::Hidden);
+    overlay.add_css_class("attachment-image");
+    overlay.set_child(Some(&size));
+    overlay.add_overlay(&pic);
+    overlay.set_measure_overlay(&pic, false);
     overlay.add_overlay(&play_icon);
     play_icon.set_halign(gtk::Align::Center);
     play_icon.set_valign(gtk::Align::Center);
@@ -592,12 +615,12 @@ pub(super) fn video_widget(path: &str, dimensions: Option<(i32, i32)>) -> gtk::W
     let path_string = path.to_string();
 
     if let Some((width, height)) = dimensions {
-        let (thumb_w, thumb_h) = thumbnail_size(width, height, MAX_W, MAX_H);
-        pic.set_size_request(thumb_w, thumb_h);
+        let (thumb_w, thumb_h) = preview_size(width, height, MAX_W, MAX_H);
+        size.set_size_request(thumb_w, thumb_h);
     }
 
     let has_cached_thumbnail = if let Some(cached) = cached_thumbnail(path) {
-        pic.set_size_request(cached.width, cached.height);
+        size.set_size_request(cached.width, cached.height);
         pic.set_paintable(Some(&cached.texture));
         true
     } else {
@@ -607,12 +630,13 @@ pub(super) fn video_widget(path: &str, dimensions: Option<(i32, i32)>) -> gtk::W
     // Schedule background decode via the video scheduler.
     if !has_cached_thumbnail {
         let weak = pic.downgrade();
+        let size = size.downgrade();
         crate::video::schedule_video_thumbnails(
             vec![std::path::PathBuf::from(path)],
             CHAT_THUMBNAIL_MAX_EDGE,
             {
                 move |result| {
-                    if let Some(pic) = weak.upgrade() {
+                    if let (Some(pic), Some(size)) = (weak.upgrade(), size.upgrade()) {
                         match result {
                             Ok(decoded) => {
                                 let w = decoded.width as i32;
@@ -626,10 +650,10 @@ pub(super) fn video_widget(path: &str, dimensions: Option<(i32, i32)>) -> gtk::W
                                     w as usize * 4,
                                 )
                                 .upcast::<gtk::gdk::Texture>();
-                                let (new_w, new_h) = thumbnail_size(w, h, MAX_W, MAX_H);
+                                let (new_w, new_h) = preview_size(w, h, MAX_W, MAX_H);
 
-                                let old_h = pic.height_request();
-                                pic.set_size_request(new_w, new_h);
+                                let old_h = size.height_request();
+                                size.set_size_request(new_w, new_h);
                                 if old_h != new_h {
                                     maybe_adjust_scroll_for_thumbnail(
                                         pic.upcast_ref(),
@@ -656,6 +680,22 @@ pub(super) fn video_widget(path: &str, dimensions: Option<(i32, i32)>) -> gtk::W
     let gesture = gtk::GestureClick::new();
     let path_owned = path.to_string();
     let overlay_weak = overlay.downgrade();
+    let (o, c) = (overlay.downgrade(), captions.clone());
+    let prepare: Rc<dyn Fn()> = Rc::new(move || {
+        if let (Some(overlay), Some(guid)) = (o.upgrade(), c.missing()) {
+            let _ = overlay.activate_action("msg.captions", Some(&guid.to_variant()));
+        }
+    });
+    super::playback::InChat { path: path.into(), captions: captions.clone(), prepare: prepare.clone() }.put_on(overlay.upcast_ref());
+    // Pulled out of the chat, it plays in a window of its own.
+    let (o, p, c, ready) = (overlay.downgrade(), path_owned.clone(), captions.clone(), prepare.clone());
+    dragged_out(&overlay, move || {
+        let Some(host) = o.upgrade().and_then(|o| find_lightbox_host(o.upcast_ref())) else { return };
+        ready();
+        if let Some(video) = start_video(&host, &p, c.clone()) {
+            super::floating::show(&host, video, true);
+        }
+    });
     gesture.connect_released(move |_, _, _, _| {
         log::debug!("video click handler fired for {path_owned}");
         let Some(overlay) = overlay_weak.upgrade() else {
@@ -666,7 +706,8 @@ pub(super) fn video_widget(path: &str, dimensions: Option<(i32, i32)>) -> gtk::W
             log::debug!("video click: find_lightbox_host returned None for {path_owned}");
             return;
         };
-        show_video_lightbox(&host, &path_owned);
+        prepare();
+        show_video_lightbox(&host, &path_owned, captions.clone());
     });
     overlay.add_controller(gesture);
 
@@ -674,7 +715,7 @@ pub(super) fn video_widget(path: &str, dimensions: Option<(i32, i32)>) -> gtk::W
 }
 
 /// Walk up from `w` to the named overlay we wrap the messaging UI in.
-fn find_lightbox_host(w: &gtk::Widget) -> Option<gtk::Overlay> {
+pub(super) fn find_lightbox_host(w: &gtk::Widget) -> Option<gtk::Overlay> {
     let mut cur = w.parent();
     while let Some(p) = cur {
         if p.widget_name().as_str() == "lightbox-host" {
@@ -683,31 +724,6 @@ fn find_lightbox_host(w: &gtk::Widget) -> Option<gtk::Overlay> {
         cur = p.parent();
     }
     None
-}
-
-/// The image's right-click menu, pointing at the click.
-fn show_image_menu(pic: &gtk::Picture, x: f64, y: f64, path: &str, save_name: &str) {
-    let popover = gtk::Popover::builder().autohide(true).has_arrow(false).build();
-    popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-
-    let save = gtk::Button::builder()
-        .label("Save Image…")
-        .css_classes(["flat"])
-        .build();
-    let pic_for_save = pic.clone();
-    let popover_for_save = popover.clone();
-    let path = path.to_string();
-    let save_name = save_name.to_string();
-    save.connect_clicked(move |_| {
-        save_attachment_as(&pic_for_save, &path, &save_name);
-        popover_for_save.popdown();
-    });
-
-    popover.set_child(Some(&save));
-    popover.set_parent(pic);
-    // Unparent on close to avoid accumulating hidden children.
-    popover.connect_closed(|p| p.unparent());
-    popover.popup();
 }
 
 thread_local! {
@@ -810,7 +826,7 @@ pub(super) fn suggested_save_name(name: Option<&str>, local_path: &str) -> Strin
 /// press Escape to dismiss. A paired motion file gets a corner play affordance
 /// which opens the video lightbox without changing dismissal behavior. A
 /// corner button (or Ctrl+S) saves the image under `save_name`.
-fn show_lightbox(host: &gtk::Overlay, path: &str, save_name: &str, motion_path: Option<&str>) {
+pub(super) fn show_lightbox(host: &gtk::Overlay, path: &str, save_name: &str, motion_path: Option<&str>) {
     log::debug!("show_lightbox: opening {path}");
     let Some(texture) = load_texture(path) else {
         log::warn!("show_lightbox: load_texture returned None for {path}");
@@ -823,7 +839,9 @@ fn show_lightbox(host: &gtk::Overlay, path: &str, save_name: &str, motion_path: 
     dim.set_vexpand(true);
 
     let pic = gtk::Picture::new();
-    pic.set_paintable(Some(&texture));
+    let turned = super::rotated::Rotated::new(&texture);
+    pic.set_paintable(Some(&turned));
+    super::rotated::twist(&pic, &turned);
     pic.set_content_fit(gtk::ContentFit::ScaleDown);
     pic.set_can_shrink(true);
     pic.set_hexpand(true);
@@ -866,6 +884,16 @@ fn show_lightbox(host: &gtk::Overlay, path: &str, save_name: &str, motion_path: 
         save_button.connect_clicked(move |b| save_attachment_as(b, &path, &save_name));
     }
     content.add_overlay(&save_button);
+    let turn_button = gtk::Button::from_icon_name("object-rotate-right-symbolic");
+    turn_button.add_css_class("media-overlay-button");
+    turn_button.set_tooltip_text(Some("Rotate (R)"));
+    turn_button.set_halign(gtk::Align::End);
+    turn_button.set_valign(gtk::Align::Start);
+    turn_button.set_margin_end(64);
+    turn_button.set_margin_top(16);
+    let turn = turned.clone();
+    turn_button.connect_clicked(move |_| turn.turn());
+    content.add_overlay(&turn_button);
     dim.append(&content);
 
     // Toplevel window for reliable key event capture.
@@ -886,6 +914,11 @@ fn show_lightbox(host: &gtk::Overlay, path: &str, save_name: &str, motion_path: 
             && (key == gtk::gdk::Key::s || key == gtk::gdk::Key::S);
         if ctrl_s && dim_k.parent().is_some() {
             save_attachment_as(&dim_k, &path_k, &save_name_k);
+            glib::Propagation::Stop
+        } else if key == gtk::gdk::Key::r && dim_k.parent().is_some()
+            && !modifiers.intersects(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK)
+        {
+            turned.turn();
             glib::Propagation::Stop
         } else if key == gtk::gdk::Key::Escape && dim_k.parent().is_some() {
             if let Some(ref win) = tl_esc {
@@ -913,7 +946,7 @@ fn show_lightbox(host: &gtk::Overlay, path: &str, save_name: &str, motion_path: 
                 win.remove_controller(&keys_for_motion);
             }
             host_for_motion.remove_overlay(&dim_for_motion);
-            show_video_lightbox(&host_for_motion, &motion_path);
+            show_video_lightbox(&host_for_motion, &motion_path, Default::default());
         });
     }
 
@@ -931,14 +964,37 @@ fn show_lightbox(host: &gtk::Overlay, path: &str, save_name: &str, motion_path: 
     dim.add_controller(click);
 
     host.add_overlay(&dim);
+    let (host, dim) = (host.clone(), dim.downgrade());
+    VIEWER.set(Some(Rc::new(move || {
+        if let Some(dim) = dim.upgrade().filter(|d| d.parent().is_some()) {
+            host.remove_overlay(&dim);
+        }
+    })));
+}
+
+thread_local! {
+    /// Closes the photo or video that was opened last, if it still is.
+    static VIEWER: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn close_viewer() {
+    if let Some(close) = VIEWER.take() {
+        close();
+    }
 }
 
 /// Open the fullscreen viewer for a video at `path`. Auto-plays with audio.
 /// Click the video to toggle play/pause. Click outside (dim area) or press
 /// Escape to dismiss (stopping the audio pipeline).
-fn show_video_lightbox(host: &gtk::Overlay, path: &str) {
+pub(super) fn show_video_lightbox(host: &gtk::Overlay, path: &str, captions: super::audio::Captions) {
+    if let Some(video) = start_video(host, path, captions) {
+        view_video(host, video);
+    }
+}
+
+fn start_video(host: &gtk::Overlay, path: &str, captions: super::audio::Captions) -> Option<super::playback::Playing> {
     use gstreamer as gst;
-    use gst::prelude::{ElementExt, ElementExtManual};
+    use gst::prelude::ElementExt;
 
     // Initialise gstreamer and register the static gtk4paintablesink plugin
     // exactly once per process (see src/video.rs).
@@ -951,18 +1007,67 @@ fn show_video_lightbox(host: &gtk::Overlay, path: &str) {
         .build()
         .expect("Failed to create playbin");
 
-    // Simple file:// URI — see note in render(), not worth a url crate dep.
-    let uri = format!("file://{}", path);
-    playbin.set_property("uri", &uri);
+    match glib::filename_to_uri(path, None) {
+        Ok(uri) => playbin.set_property("uri", uri.as_str()),
+        Err(e) => {
+            log::warn!("a video has a strange path: {e}");
+            return None;
+        }
+    }
+    super::playback::keep_pitch(&playbin);
 
     let video_sink = gst::ElementFactory::make("gtk4paintablesink")
         .name("video-sink")
         .build()
         .expect("Failed to create gtk4paintablesink");
     playbin.set_property("video-sink", &video_sink);
+    super::floating::pause();
+    super::audio::pause();
 
     // Obtain the Paintable that the sink renders into.
     let paintable: gtk::gdk::Paintable = video_sink.property("paintable");
+
+    let turned = super::rotated::Rotated::new(&paintable);
+    // Auto-play.
+    if let Err(e) = playbin.set_state(gst::State::Playing) {
+        log::warn!("a video can't be played: {e}");
+    }
+    Some(super::playback::Playing::new(playbin, turned, host, path, captions))
+}
+
+/// Whether a place in a widget of the size `room` is on the picture in its
+/// middle, which is made smaller to fit but never larger.
+fn on_picture(at: (f64, f64), room: (i32, i32), picture: (i32, i32)) -> bool {
+    let [rw, rh, pw, ph] = [room.0, room.1, picture.0, picture.1].map(f64::from);
+    if pw <= 0.0 || ph <= 0.0 {
+        return true; // Not known yet.
+    }
+    let scale = (rw / pw).min(rh / ph).min(1.0);
+    (at.0 - rw / 2.0).abs() <= pw * scale / 2.0 && (at.1 - rh / 2.0).abs() <= ph * scale / 2.0
+}
+
+/// Run `out` once `widget` is dragged with the mouse. Fingers scroll.
+fn dragged_out(widget: &impl IsA<gtk::Widget>, out: impl Fn() + 'static) {
+    let (drag, out) = (gtk::GestureDrag::new(), Rc::new(out));
+    drag.connect_drag_update(move |g, x, y| {
+        let finger = g.device().is_none_or(|d| d.source() == gtk::gdk::InputSource::Touchscreen);
+        if x.hypot(y) < 14.0 || finger {
+            return;
+        }
+        g.set_state(gtk::EventSequenceState::Claimed);
+        g.reset();
+        // What is dragged may go away: not in the middle of its own gesture.
+        let out = out.clone();
+        glib::idle_add_local_once(move || out());
+    });
+    widget.add_controller(drag);
+}
+
+/// The viewer for a video that is already playing, such as one that comes back
+/// from its own window.
+pub(super) fn view_video(host: &gtk::Overlay, video: super::playback::Playing) {
+    use gst::prelude::ElementExt;
+    use gstreamer as gst;
 
     // --- UI: dim layer + picture + dismissal pattern (mirrors show_lightbox) ---
 
@@ -972,7 +1077,7 @@ fn show_video_lightbox(host: &gtk::Overlay, path: &str) {
     dim.set_vexpand(true);
 
     let pic = gtk::Picture::new();
-    pic.set_paintable(Some(&paintable));
+    pic.set_paintable(Some(&video.picture));
     pic.set_content_fit(gtk::ContentFit::ScaleDown);
     pic.set_can_shrink(true);
     pic.set_hexpand(true);
@@ -983,76 +1088,125 @@ fn show_video_lightbox(host: &gtk::Overlay, path: &str) {
     pic.set_margin_end(32);
     dim.append(&pic);
 
-    // Auto-play.
-    playbin
-        .set_state(gst::State::Playing)
-        .expect("Failed to start video playback");
+    // What is being said.
+    let words = gtk::Label::builder()
+        .wrap(true)
+        .justify(gtk::Justification::Center)
+        .halign(gtk::Align::Center)
+        .margin_bottom(24)
+        .height_request(56)
+        .css_classes(["captions"])
+        .build();
+    dim.append(&words);
+
+    // Toplevel window for reliable key event capture.
+    let toplevel = host.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+    let was_fullscreen = toplevel.as_ref().is_some_and(|w| w.is_fullscreen());
+    let keys = gtk::EventControllerKey::new();
+    // `true` ends the video, `false` leaves it to somebody else.
+    let leave: Rc<dyn Fn(bool)> = {
+        let (host, dim, playbin) = (host.clone(), dim.downgrade(), video.player.clone());
+        let (toplevel, keys) = (toplevel.clone(), keys.downgrade());
+        Rc::new(move |stop| {
+            let Some(dim) = dim.upgrade().filter(|d| d.parent().is_some()) else { return };
+            if stop {
+                let _ = playbin.set_state(gst::State::Null);
+            }
+            if let Some(window) = &toplevel {
+                if let Some(keys) = keys.upgrade() {
+                    window.remove_controller(&keys);
+                }
+                if window.is_fullscreen() && !was_fullscreen {
+                    window.unfullscreen();
+                }
+            }
+            host.remove_overlay(&dim);
+        })
+    };
+
+    host.add_overlay(&dim);
+    super::audio::follow_captions(&words, &video.player, video.captions.clone());
+    let close: Rc<dyn Fn()> = {
+        let leave = leave.clone();
+        Rc::new(move || leave(true))
+    };
+    VIEWER.set(Some(close.clone()));
+    let float = super::playback::button("view-restore-symbolic", "Float in Its Own Window (P)");
+    {
+        let (h, v, l) = (host.clone(), video.clone(), leave.clone());
+        float.connect_clicked(move |_| {
+            l(false);
+            super::floating::show(&h, v.clone(), false);
+        });
+        let (host, video) = (host.clone(), video.clone());
+        dragged_out(&pic, move || {
+            leave(false);
+            super::floating::show(&host, video.clone(), true);
+        });
+    }
+    let controls = super::playback::Controls::new(&video, &words, false, &[float.clone().upcast()], close.clone());
+    dim.append(&controls.widget);
+
+    super::rotated::twist(&pic, &video.picture);
 
     // Click on the video picture toggles play/pause.
     let toggle_gesture = gtk::GestureClick::new();
     toggle_gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let pb_toggle = playbin.clone();
-    toggle_gesture.connect_released(move |_, _, _, _| {
-        let new_state = match pb_toggle.current_state() {
-            gst::State::Playing => gst::State::Paused,
-            _ => gst::State::Playing,
-        };
-        let _ = pb_toggle.set_state(new_state);
+    let (c, end) = (controls.clone(), close.clone());
+    toggle_gesture.connect_released(move |gesture, _, x, y| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        let on_video = gesture.widget().and_downcast::<gtk::Picture>().is_none_or(|pic| {
+            let video = pic.paintable().map_or((0, 0), |p| (p.intrinsic_width(), p.intrinsic_height()));
+            on_picture((x, y), (pic.width(), pic.height()), video)
+        });
+        // Beside it, where the widget is empty, closes it.
+        if on_video { c.toggle() } else { end() }
     });
     pic.add_controller(toggle_gesture);
 
-    // Toplevel window for reliable key event capture.
-    let toplevel = host.root().and_then(|r| r.downcast::<gtk::Window>().ok());
-
-    // Escape handler on the toplevel window in Capture phase.
     // Capture fires before focus routing, so focus location doesn't matter.
-    let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let keys_for_dismiss = keys.clone();
-    let host_k = host.clone();
-    let dim_k = dim.clone();
-    let pb_esc = playbin.clone();
-    let tl_esc = toplevel.clone();
-    keys.connect_key_pressed(move |ctrl, key, _, _| {
-        if key == gtk::gdk::Key::Escape && dim_k.parent().is_some() {
-            let _ = pb_esc.set_state(gst::State::Null);
-            if let Some(ref win) = tl_esc {
-                win.remove_controller(ctrl);
-            }
-            host_k.remove_overlay(&dim_k);
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+    let close_by_key = close.clone();
+    keys.connect_key_pressed(move |_, key, _, held| {
+        if key == gtk::gdk::Key::Escape {
+            close_by_key();
+            return glib::Propagation::Stop;
         }
+        let plain = !held.intersects(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK);
+        if plain && key == gtk::gdk::Key::p {
+            float.emit_clicked();
+            return glib::Propagation::Stop;
+        }
+        if plain && controls.key(key) { glib::Propagation::Stop } else { glib::Propagation::Proceed }
     });
     if let Some(ref win) = toplevel {
         win.add_controller(keys);
     }
 
-    // Click on the dim background (outside the picture) dismisses, also
-    // removes the key controller. Default Bubble phase fires for clicks on
-    // the dim's empty area; clicks on the picture are caught in Capture
-    // phase by toggle_gesture above.
+    // Click on the dim background (outside the picture) dismisses.
     let dismiss_gesture = gtk::GestureClick::new();
-    let host_c = host.clone();
-    let dim_c = dim.clone();
-    let pb_dismiss = playbin.clone();
-    let tl_click = toplevel.clone();
-    dismiss_gesture.connect_released(move |_, _, _, _| {
-        let _ = pb_dismiss.set_state(gst::State::Null);
-        if let Some(ref win) = tl_click {
-            win.remove_controller(&keys_for_dismiss);
-        }
-        host_c.remove_overlay(&dim_c);
-    });
+    dismiss_gesture.connect_released(move |_, _, _, _| close());
     dim.add_controller(dismiss_gesture);
-
-    host.add_overlay(&dim);
 }
 
 #[cfg(test)]
 mod save_name_tests {
-    use super::suggested_save_name;
+    use super::{on_picture, preview_size, suggested_save_name};
+
+    #[test]
+    fn beside_the_video_is_not_on_it() {
+        let tall = |x, y| on_picture((x, y), (800, 400), (360, 720));
+        assert!(tall(400.0, 5.0) && tall(310.0, 200.0));
+        assert!(!tall(290.0, 200.0) && !tall(700.0, 200.0));
+        assert!(!on_picture((400.0, 20.0), (800, 400), (100, 100)), "small ones aren't enlarged");
+    }
+
+    #[test]
+    fn previews_keep_their_shape() {
+        assert_eq!(preview_size(576, 1024, 260.0, 340.0), (191, 340));
+        assert_eq!(preview_size(1024, 576, 260.0, 340.0), (260, 146));
+        assert_eq!(preview_size(1024, 200, 260.0, 340.0), (260, 130), "cropped");
+    }
 
     const CACHED: &str = "/home/u/.local/share/bubbles/attachments/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed_0.heic";
 

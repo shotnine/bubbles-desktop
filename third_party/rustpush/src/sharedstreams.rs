@@ -7,6 +7,7 @@ use openssl::sha::sha1;
 use plist::{Date, Dictionary, Value};
 use reqwest::header::{HeaderMap, HeaderName};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio_util::task::AbortOnDropHandle;
 use crate::{APSConnection, APSConnectionResource, APSMessage, APSState, LoginDelegate, OSConfig, PushError, ResourceState, aps::APSInterestToken, auth::{MobileMeDelegateResponse, TokenProvider}, imessage::messages::AttachmentPreparedPut, login_apple_delegates, mmcs::{Container, FileContainer, MMCSConfig, PreparedPut, authorize_get, authorize_put, get_mmcs, prepare_put, put_mmcs}, util::{DebugMutex, DebugRwLock, REQWEST, Resource, ResourceManager, base64_encode, decode_hex, encode_hex, plist_to_string}};
 use rand::Rng;
 use uuid::Uuid;
@@ -221,9 +222,8 @@ pub struct SharedStreamClient<P: AnisetteProvider> {
 }
 
 impl<P: AnisetteProvider> SharedStreamClient<P> {
-    async fn get_headers(&self) -> Result<HeaderMap, PushError> {
-        let state_lock = self.state.read().await;
-
+    // dsid comes from the caller. This function waits on the network, so it must not take the state lock.
+    async fn get_headers(&self, dsid: &str) -> Result<HeaderMap, PushError> {
         let mme_token = self.token_provider.get_mme_token("mmeAuthToken").await?;
 
         let mut map = HeaderMap::new();
@@ -234,9 +234,7 @@ impl<P: AnisetteProvider> SharedStreamClient<P> {
         map.insert("x-apple-i-device-type", "1".parse().unwrap());
         map.insert("Accept", "*/*".parse().unwrap());
         map.insert("X-Apple-I-Locale", "en_US".parse().unwrap());
-        map.insert("Authorization", format!("X-MobileMe-AuthToken {}", base64_encode(format!("{}:{}", state_lock.dsid, mme_token).as_bytes())).parse().unwrap());
-        
-        drop(state_lock);
+        map.insert("Authorization", format!("X-MobileMe-AuthToken {}", base64_encode(format!("{}:{}", dsid, mme_token).as_bytes())).parse().unwrap());
 
         let mut base_headers = self.anisette.lock().await.get_headers().await?.clone();
 
@@ -248,12 +246,15 @@ impl<P: AnisetteProvider> SharedStreamClient<P> {
     }
 
     pub async fn get_album<T: DeserializeOwned>(&self, album: &str, url: &str, enter: impl Serialize) -> Result<T, PushError> {
-        let state = self.state.read().await;
-        let location = state.albums.iter().find(|a| a.albumguid == album).unwrap().albumlocation.clone().expect("Not a confirmed location?");
-        drop(state);
+        // Copy the location and dsid so this read lock is released before get_headers and the HTTP request.
+        let (location, dsid) = {
+            let state = self.state.read().await;
+            let location = state.albums.iter().find(|a| a.albumguid == album).unwrap().albumlocation.clone().expect("Not a confirmed location?");
+            (location, state.dsid.clone())
+        };
 
         let resp = REQWEST.post(format!("{}{}", location, url))
-            .headers(self.get_headers().await?)
+            .headers(self.get_headers(&dsid).await?)
             .header("Content-Type", "text/plist")
             .body(plist_to_string(&enter)?)
             .send().await?;
@@ -268,14 +269,16 @@ impl<P: AnisetteProvider> SharedStreamClient<P> {
     }
 
     pub async fn request_me(&self, url: &str, enter: impl Serialize) -> Result<Vec<u8>, PushError> {
-        let state_lock = self.state.read().await;
-        let resp = REQWEST.post(format!("{}/{}/sharedstreams/{}", state_lock.host, state_lock.dsid, url))
-            .headers(self.get_headers().await?)
+        // Clone the host and dsid so this read lock is released before get_headers and the HTTP request.
+        let (host, dsid) = {
+            let state_lock = self.state.read().await;
+            (state_lock.host.clone(), state_lock.dsid.clone())
+        };
+        let resp = REQWEST.post(format!("{}/{}/sharedstreams/{}", host, dsid, url))
+            .headers(self.get_headers(&dsid).await?)
             .header("Content-Type", "text/plist")
             .body(plist_to_string(&enter)?)
             .send().await?;
-
-        drop(state_lock);
 
         let mut state_lock = self.state.write().await;
         if let Some(host) = resp.headers().get("X-Apple-MME-Host") {
@@ -875,7 +878,7 @@ impl<P, F> SyncController<P, F>
 impl<P, F> Resource for SyncController<P, F>
     where P: AnisetteProvider + Send + Sync + 'static,
         F: FilePackager + Send + Sync + 'static {
-    async fn generate(self: &std::sync::Arc<Self>) -> Result<tokio::task::JoinHandle<()>, PushError> {
+    async fn generate(self: &std::sync::Arc<Self>) -> Result<AbortOnDropHandle<()>, PushError> {
         info!("Syncing now!");
         
         let mut locked_receiver = self.foreground_locked.subscribe();
@@ -892,7 +895,7 @@ impl<P, F> Resource for SyncController<P, F>
         
         let respawn_ref = self.clone();
         let sync_interval = self.sync_interval;
-        Ok(tokio::spawn(async move {
+        Ok(AbortOnDropHandle::new(tokio::spawn(async move {
             select! {
                 _timeout = tokio::time::sleep(sync_interval) => {
                     let mut dirty_map = respawn_ref.dirty_map.lock().await;
@@ -903,7 +906,7 @@ impl<P, F> Resource for SyncController<P, F>
                 },
                 _watch = respawn_ref.watch_filesystem() => {}
             }
-        }))
+        })))
     }
 }
 

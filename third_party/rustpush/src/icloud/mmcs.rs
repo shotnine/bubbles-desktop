@@ -1,6 +1,6 @@
 use std::{io::Cursor, collections::HashMap};
 
-use crate::{aps::get_message, error::PushError, mmcsp::{self, authorize_get_response, authorize_put::put_data::{Chunk, FordDesc}, authorize_put_response::{upload_target::ChunkIdentifier, UploadTarget}, Container as ProtoContainer, FordChunk, FordChunkItem, FordItem, HttpRequest}, util::{decode_hex, encode_hex, plist_to_bin, REQWEST}, APSConnectionResource};
+use crate::{APSConnectionResource, aps::get_message, error::PushError, mmcsp::{self, Container as ProtoContainer, FordChunk, FordChunkItem, FordItem, HttpRequest, authorize_get_response, authorize_put::put_data::{Chunk, FordDesc}, authorize_put_response::{UploadTarget, upload_target::ChunkIdentifier}}, util::{REQWEST, REQWEST_NO_TIMEOUT, decode_hex, encode_hex, plist_to_bin}};
 use aes::Aes256;
 use aes_siv::siv::CmacSiv;
 use hkdf::Hkdf;
@@ -290,7 +290,7 @@ impl MMCSPutContainer {
             let request = self.target.request.clone().unwrap();
             let user_agent = self.user_agent.clone();
             let task = tokio::spawn(async move {
-                let response = transfer_mmcs_container(&REQWEST, &request, Some(body), &user_agent).await?;
+                let response = transfer_mmcs_container(&REQWEST_NO_TIMEOUT, &request, Some(body), &user_agent).await?;
                 Ok::<_, PushError>(response)
             });
             self.finalize = Some(task);
@@ -971,7 +971,7 @@ impl MMCSGetContainer {
     // opens an HTTP stream if not already open
     async fn ensure_stream(&mut self) -> Result<(), PushError> {
         if self.response.is_none() {
-            let response = transfer_mmcs_container(&REQWEST, &self.container.request.as_ref().unwrap(), None, &self.user_agent).await?;
+            let response = transfer_mmcs_container(&REQWEST_NO_TIMEOUT, &self.container.request.as_ref().unwrap(), None, &self.user_agent).await?;
             self.confirm = Some(MMCSReceipt::Get(confirm_for_resp(&response, &get_container_url(&self.container.request.as_ref().unwrap()), &self.container.cl_auth_p2, None)));
             self.response = Some(response);
         }
@@ -1081,8 +1081,13 @@ pub async fn get_mmcs(config: &MMCSConfig, authorized: AuthorizedOperation, file
         }).collect();
 
         let targets = ford_containers.iter_mut().map(|c| {
-            let container = containers.get(c.1.container_index as usize).unwrap();
-            let chunk = &container.chunks[c.1.chunk_index as usize].encryption.as_ref().expect("Ford chunk has no ford meta?");
+            // a container can hold the ford records of several files; the one for this file's key is named 0x01 || sha1(key),
+            // which is not always the one `ford_reference` points at
+            let mut want = vec![0x01u8]; want.extend_from_slice(&sha1(&c.3));
+            let own = containers.iter().flat_map(|k| k.chunks.iter()).filter_map(|k| k.encryption.as_ref())
+                .find(|e| e.for_chunks.as_ref().map_or(false, |f| f.keys_container == want));
+            let referenced = containers.get(c.1.container_index as usize).and_then(|k| k.chunks.get(c.1.chunk_index as usize)).and_then(|k| k.encryption.as_ref());
+            let chunk = own.or(referenced).expect("Ford chunk has no ford meta?");
             
             ChunkedContainer::new(vec![
                 ChunkDesc {
@@ -1111,15 +1116,23 @@ pub async fn get_mmcs(config: &MMCSConfig, authorized: AuthorizedOperation, file
             let mut cipher = CmacSiv::<Aes256>::new_from_slice(&result).unwrap();
             // first byte is 4 if initial key is 256 bit, 3 otherwise
             // Decrypted chunk keys: never print them.
-            let data = cipher.decrypt::<&[&[u8]], &&[u8]>(&[&ford[1..17], &ford[..1]], &ford[17..]).unwrap();
+            let data = cipher.decrypt::<&[&[u8]], &&[u8]>(&[&ford[1..17], &ford[..1]], &ford[17..])
+                .map_err(|_| PushError::MMCSGetFailed(Some("ford key record failed to decrypt".to_string())))?;
 
-            let chunks = FordChunk::decode(Cursor::new(&data))?;
-            let item = chunks.item.expect("Ford chunks missing?");
-            for (ford, reference) in item.chunks.into_iter().zip(references.iter()) {
+            // two layouts: one entry per chunk (field 1), or chunks of equal length grouped (field 2)
+            let per_chunk: Vec<(Vec<u8>, Vec<u8>)> = match FordChunk::decode(Cursor::new(&data))?.item {
+                Some(item) => item.chunks.into_iter().map(|c| (c.key, c.chunk_len)).collect(),
+                None => {
+                    let item = mmcsp::FordChunkV2::decode(Cursor::new(&data))?.item
+                        .ok_or_else(|| PushError::MMCSGetFailed(Some("ford record has no chunk list".to_string())))?;
+                    item.groups.into_iter().flat_map(|g| { let len = g.chunk_len; g.keys.into_iter().map(move |k| (k.key, len.clone())) }).collect()
+                }
+            };
+            for ((key, chunk_len), reference) in per_chunk.into_iter().zip(references.iter()) {
                 let container = containers.get(reference.container_index as usize).unwrap();
                 let chunk = &container.chunks[reference.chunk_index as usize];
 
-                ford_keymap.insert(chunk.meta.as_ref().unwrap().checksum.clone(), (ford.key, ford.chunk_len));
+                ford_keymap.insert(chunk.meta.as_ref().unwrap().checksum.clone(), (key, chunk_len));
             }
 
         }

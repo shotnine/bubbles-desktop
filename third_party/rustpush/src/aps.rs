@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf, split}, net::{TcpListener, TcpStream}, select, sync::{broadcast::{self, Receiver, Sender, error::RecvError}, mpsc}, task::{self, JoinHandle}};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
 use async_recursion::async_recursion;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::{OSConfig, PushError, activation::activate, auth::{NonceType, do_ids_signature, generate_nonce}, imessage::messages, statuskit::statuskitp::{Channel, SubscribeToChannel, SubscribedTopic}, util::{APNS_BAG, BinaryReadExt, DebugMutex, DebugRwLock, KeyPair, KeyPairNew, Resource, ResourceManager, base64_encode, bin_deserialize, bin_deserialize_opt, bin_serialize, bin_serialize_opt, decode_hex, encode_hex, get_bag, plist_to_bin}};
 
@@ -237,7 +238,8 @@ impl APSPackedEncoder {
         } else {
             // search in tag cache
             if let Some(existing) = self.key_table.get_buf_idx(&attribute.id) {
-                self.write_tagged_value(5, existing as u64, 0x20 | flags, writer)?;
+                info!("Using kcache {existing}");
+                writer.write_all(&[0x20 | flags | existing as u8])?;
             } else {
                 self.write_tagged_value(4, attribute.id.len() as u64 - 1, 0x10 | flags, writer)?;
 
@@ -248,6 +250,7 @@ impl APSPackedEncoder {
 
         // actually write the value
         if let Some(existing) = existing {
+            info!("Using vcache {existing}");
             self.write_tagged_value(8, existing as u64, 0, writer)?;
         } else if let Some(cached_buf) = cached_buf {
             writer.write_all(&cached_buf)?;
@@ -1065,10 +1068,14 @@ pub struct APSConnectionResource {
 const APNS_PORT: u16 = 5223;
 
 async fn open_socket() -> Result<(TlsStream<TcpStream>, Option<APSPackedEncoder>, Option<APSPackedDecoder>), PushError> {
-    let certs = rustls_pemfile::certs(&mut Cursor::new(include_bytes!("../certs/root/profileidentity.ess.apple.com.cert")))?;
-
     let mut root_store = RootCertStore::empty();
-    root_store.add(CertificateDer::from_slice(&certs.into_iter().nth(0).unwrap()))?;
+    for der in [
+        include_bytes!("../certs/root/AppleIncRootCertificate.cer").as_slice(),
+        include_bytes!("../certs/root/AppleRootCA-G2.cer").as_slice(),
+        include_bytes!("../certs/root/AppleRootCA-G3.cer").as_slice(),
+    ] {
+        root_store.add(CertificateDer::from_slice(der))?;
+    }
     let mut config: ClientConfig = ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
@@ -1093,11 +1100,16 @@ async fn open_socket() -> Result<(TlsStream<TcpStream>, Option<APSPackedEncoder>
     if let Some(protocol) = stream.get_ref().1.alpn_protocol() {
         let protocol = std::str::from_utf8(protocol).unwrap();
         if protocol.starts_with("apns-pack-v1") {
-            let mut parts = protocol.split(":");
-            let encoder_count: usize = parts.nth(1).expect("Bad ALPN1!").parse().expect("Bad alpn3!");
-            let decoder_count: usize = parts.next().expect("Bad ALPN2!").parse().expect("Bad alpn4!");
-            encoder = Some(APSPackedEncoder::new_with_cache_size(encoder_count));
-            decoder = Some(APSPackedDecoder::new_with_cache_size(decoder_count));
+            if protocol.contains(":") {
+                let mut parts = protocol.split(":");
+                let encoder_count: usize = parts.nth(1).expect("Bad ALPN1!").parse().expect("Bad alpn3!");
+                let decoder_count: usize = parts.next().expect("Bad ALPN2!").parse().expect("Bad alpn4!");
+                encoder = Some(APSPackedEncoder::new_with_cache_size(encoder_count));
+                decoder = Some(APSPackedDecoder::new_with_cache_size(decoder_count));
+            } else {
+                encoder = Some(APSPackedEncoder::default());
+                decoder = Some(APSPackedDecoder::default());
+            }
         }
     }
 
@@ -1105,7 +1117,7 @@ async fn open_socket() -> Result<(TlsStream<TcpStream>, Option<APSPackedEncoder>
 }
 
 impl Resource for APSConnectionResource {
-    async fn generate(self: &Arc<Self>) -> Result<JoinHandle<()>, PushError> {
+    async fn generate(self: &Arc<Self>) -> Result<AbortOnDropHandle<()>, PushError> {
         info!("Generating APS");
         let (socket, encoder, mut decoder) = match open_socket().await {
             Ok(e) => e,
@@ -1125,7 +1137,7 @@ impl Resource for APSConnectionResource {
         info!("Locked socket");
 
         let maintenance_self = self.clone();
-        let maintenence_handle = task::spawn(async move {
+        let maintenence_handle = AbortOnDropHandle::new(task::spawn(async move {
             loop {
                 match APSMessage::read_from_stream(&mut read, &mut decoder).await {
                     Ok(Some(msg)) => {
@@ -1139,7 +1151,7 @@ impl Resource for APSConnectionResource {
                     }
                 };
             }
-        });
+        }));
 
         if let Err(err) = self.clone().do_connect().await {
             error!("failed to connect {err}!");
@@ -1364,22 +1376,21 @@ impl APSConnectionResource {
         Err(PushError::SendTimedOut)
     }
 
-    async fn get_manager(&self) -> APSConnection {
-        self.manager.lock().await.as_ref().unwrap().upgrade().unwrap()
+    async fn get_manager(&self) -> Option<APSConnection> {
+        self.manager.lock().await.as_ref().and_then(|manager| manager.upgrade())
     }
 
     async fn do_reload(&self) {
-        self.get_manager().await.request_update().await;
+        let Some(manager) = self.get_manager().await else { return };
+        manager.request_update().await;
     }
 
     pub async fn send(&self, message: APSMessage) -> Result<(), PushError> {
         info!("Attempting to send");
         // during init can be none
-        let manager_lock = self.manager.lock().await;
-        if let Some(manager_lock) = &*manager_lock {
-            manager_lock.upgrade().unwrap().ensure_not_failed()?;
+        if let Some(manager) = self.get_manager().await {
+            manager.ensure_not_failed()?;
         }
-        drop(manager_lock);
 
         let mut socket_guard = self.socket.lock().await;
         let socket = socket_guard.as_mut().ok_or(PushError::NotConnected)?;
@@ -1388,7 +1399,8 @@ impl APSConnectionResource {
 
             let mut buf = vec![];
             encoder.encode_message(message.to_packed_raw(), Cursor::new(&mut buf))?;
-
+            
+            debug!("Sendin2g {:?}", encode_hex(&buf));
             socket.0.write_all(&buf).await
         } else {
             let mut raw = message.to_raw();

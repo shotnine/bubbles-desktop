@@ -64,6 +64,19 @@ fn fairplay_sign(data: &[u8]) -> Result<(&'static [u8], Vec<u8>), PushError> {
     Ok((*cert, signer.sign_oneshot_to_vec(data)?))
 }
 
+/// Apple's reply for the log: tags and scripts stripped, anything that looks
+/// like an identifier or encoded data hidden, and cut to a readable length.
+fn redact_reply(body: &str) -> String {
+    let scripts = Regex::new(r"(?is)<(script|style)\b.*?</(script|style)>").unwrap();
+    let tags = Regex::new(r"(?s)<[^>]*>").unwrap();
+    let ids = Regex::new(r"[A-Za-z0-9+/=_-]*[0-9][A-Za-z0-9+/=_-]{7,}|[A-Za-z0-9+/=_-]{24,}").unwrap();
+    let spaces = Regex::new(r"\s+").unwrap();
+    let text = scripts.replace_all(body, " ");
+    let text = tags.replace_all(&text, " ");
+    let text = ids.replace_all(&text, "<hidden>");
+    spaces.replace_all(&text, " ").trim().chars().take(600).collect()
+}
+
 pub async fn activate(os_config: &dyn OSConfig) -> Result<KeyPairNew<RsaKey>, PushError> {
     let key = RsaKey::overwrite(&format!("activation:{}", os_config.get_serial_number()), 1024, KeystoreAccessRules {
         signature_padding: vec![KeystorePadding::PKCS1],
@@ -124,15 +137,22 @@ pub async fn activate(os_config: &dyn OSConfig) -> Result<KeyPairNew<RsaKey>, Pu
         .post(format!("https://albert.apple.com/deviceservices/deviceActivation?device={}", os_config.get_activation_device()))
         .header("User-Agent", os_config.get_normal_ua("ApplePushService/4.0"))
         .form(&FormBody { activation_info: plist_to_string(&request)? })
-        .send().await?
-        .text().await?;
+        .send().await?;
+    let status = request.status();
+    let request = request.text().await?;
 
     let protocol = Regex::new(r"<Protocol>(.*)</Protocol>").unwrap();
-    let captures = protocol.captures(&request).ok_or(PushError::AlbertCertParseError)?;
+    let captures = protocol.captures(&request).ok_or_else(|| {
+        log::error!("Albert reply had no activation record: HTTP {status}, {} bytes: {}", request.len(), redact_reply(&request));
+        PushError::AlbertCertParseError
+    })?;
     
     let parsed: Value = plist::from_bytes(captures[1].as_bytes())?;
 
-    let certificate = get_nested_value(&parsed, &["device-activation", "activation-record", "DeviceCertificate"]).and_then(|v| v.as_data()).ok_or(PushError::AlbertCertParseError)?;
+    let certificate = get_nested_value(&parsed, &["device-activation", "activation-record", "DeviceCertificate"]).and_then(|v| v.as_data()).ok_or_else(|| {
+        log::error!("Albert reply had no DeviceCertificate: HTTP {status}, {} bytes: {}", request.len(), redact_reply(&request));
+        PushError::AlbertCertParseError
+    })?;
 
     Ok(KeyPairNew {
         cert: X509::from_pem(certificate)?.to_der()?,

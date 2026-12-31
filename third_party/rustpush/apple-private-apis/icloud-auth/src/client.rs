@@ -479,7 +479,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
     pub fn has_valid_token(&self, name: &str) -> bool {
         self.tokens
             .get(name)
-            .is_some_and(|t| t.expiration > SystemTime::now())
+            .is_some_and(Self::still_good)
     }
 
     pub fn get_name(&self) -> (String, String) {
@@ -489,11 +489,24 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         )
     }
 
+    // BUBBLES PATCH: a pass seconds from its end is refused by the time Apple
+    // reads it, and that looks like a refused account. Renew it earlier.
+    fn still_good(token: &FetchedToken) -> bool {
+        token.expiration > SystemTime::now() + Duration::from_secs(60)
+    }
+
+    /// Count a token as run out, so the next [`Self::get_token`] signs in again.
+    pub fn expire_token(&mut self, token: &str) {
+        if let Some(t) = self.tokens.get_mut(token) {
+            t.expiration = SystemTime::UNIX_EPOCH;
+        }
+    }
+
     pub async fn get_token(&mut self, token: &str) -> Option<String> {
         let has_valid_token = if !self.tokens.is_empty() {
             let data = self.tokens.get(token)?; // if it's not here, we don't have one
             
-            data.expiration.elapsed().is_err()
+            Self::still_good(data)
         } else {
             false
         };
@@ -809,6 +822,11 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         );
         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
         gsa_headers.extend(valid_anisette.get_gsservice_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
+        // BUBBLES PATCH: since 2026-12-25 Apple answers a password exchange whose
+        // headers name no app with -20970 (found by BariStore, MIT). Use the same
+        // names the later sign-in steps already send.
+        gsa_headers.insert("X-Apple-I-Client-Bundle-Id", HeaderValue::from_str(&self.client_info.client_bundle_id).unwrap());
+        gsa_headers.insert("X-Apple-Client-App-Name", HeaderValue::from_str(&self.client_info.client_app_name).unwrap());
 
         let request_id = Uuid::new_v4().to_string().to_uppercase();
 
@@ -858,7 +876,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         // Check which SRP protocol the server selected
         let selected_protocol = res.get("sp").and_then(|v| v.as_string()).unwrap_or("s2k");
         info!(
-            "GSA SRP login: username={username} server_protocol={selected_protocol} iterations={iters}"
+            "GSA SRP login: server_protocol={selected_protocol} iterations={iters}"
         );
 
         let password_for_srp: Vec<u8> = if selected_protocol == "s2k_fo" {
@@ -936,7 +954,6 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             }).collect();
             self.tokens = keys;
         }
-        debug!("spd {:?}", decoded_spd);
 
         self.username = Some(decoded_spd.get("acname").expect("No account name?").as_string().unwrap().to_string());
         self.spd = Some(decoded_spd);
@@ -1033,7 +1050,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             return Err(Error::FailedGetting2FAConfig);
         }
         let resp = req.bytes().await?;
-        info!("Got gsa auth extras {:?}", str::from_utf8(&resp).unwrap());
+        debug!("Got gsa auth extras");
         let mut new_state: AuthenticationExtras = serde_json::from_slice(&resp)?;
         if new_state.trusted_phone_numbers.is_empty() {
             return Err(Error::HardwareKeyError);
@@ -1315,7 +1332,7 @@ mod tests {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        let future_ms = now_ms + 60_000;
+        let future_ms = now_ms + 300_000;
         let past_ms = now_ms.saturating_sub(60_000);
 
         let mut tokens = HashMap::new();
@@ -1331,6 +1348,14 @@ mod tests {
             SessionToken {
                 token: "old-token".into(),
                 expiration_ms: past_ms,
+            },
+        );
+        // Seconds from its end: Apple would refuse it on arrival.
+        tokens.insert(
+            "ending.token".to_string(),
+            SessionToken {
+                token: "ending-token".into(),
+                expiration_ms: now_ms + 5_000,
             },
         );
         let mut spd = plist::Dictionary::new();
@@ -1349,6 +1374,7 @@ mod tests {
         account.import_session(&session);
         assert!(account.has_valid_token("com.apple.gs.idms.pet"));
         assert!(!account.has_valid_token("expired.token"));
+        assert!(!account.has_valid_token("ending.token"));
         assert!(!account.has_valid_token("missing.token"));
         assert_eq!(account.get_pet().as_deref(), Some("pet-token"));
 
@@ -1368,12 +1394,14 @@ mod tests {
         let mut buf = Vec::new();
         plist::to_writer_xml(&mut buf, &exported).unwrap();
         let decoded: AccountSession = plist::from_bytes(&buf).unwrap();
-        assert_eq!(decoded.tokens.len(), 2);
+        assert_eq!(decoded.tokens.len(), 3);
 
         let mut restored = test_account();
         restored.import_session(&decoded);
         assert!(restored.has_valid_token("com.apple.gs.idms.pet"));
         assert!(!restored.has_valid_token("expired.token"));
+        restored.expire_token("com.apple.gs.idms.pet");
+        assert!(!restored.has_valid_token("com.apple.gs.idms.pet"));
     }
 
     #[test]

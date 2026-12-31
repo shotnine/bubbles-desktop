@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Try out changes on made-up messages, without touching the real ones:
+#   ./tweak          build what changed and open it
+# Changes to src/ui/style.css show in the open window as soon as they are saved.
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH="$PWD/../tools-venv/bin:$HOME/.cargo/bin:$PATH"
+nice cargo build --profile quick
+# Settings of its own, gone afterwards.
+own=$(mktemp -d); trap 'rm -rf "$own"' EXIT
+export XDG_DATA_HOME="$own/data" XDG_CACHE_HOME="$own/cache" XDG_CONFIG_HOME="$own/config"
+mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME"
+export BUBBLES_DEMO=1 BUBBLES_CSS="$PWD/src/ui/style.css"
+target/quick/bubbles

@@ -135,7 +135,19 @@ pub(super) fn sender_display(m: &StoredMessage, handles: &[String], contacts: &[
 
 /// An iMessage-style guid (uppercased UUID v4) for optimistic local inserts.
 pub(super) fn new_guid() -> String {
-    glib::uuid_string_random().to_string().to_uppercase()
+    let guid = glib::uuid_string_random().to_string().to_uppercase();
+    SENT_HERE.with_borrow_mut(|s| s.insert(guid.clone()));
+    guid
+}
+
+thread_local! {
+    /// Everything sent from this window, to tell it from what was sent on
+    /// another device.
+    static SENT_HERE: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::default();
+}
+
+pub(super) fn sent_here(guid: &str) -> bool {
+    SENT_HERE.with_borrow(|s| s.contains(guid))
 }
 
 /// Unix epoch milliseconds, matching the backend's message timestamps.
@@ -384,6 +396,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: Some("/some/path/avatar.png".into()),
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         let result = super::chat_avatar_custom_path(&c);
         assert_eq!(result, Some("/some/path/avatar.png"));
@@ -402,6 +417,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: None,
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         let result = super::chat_avatar_custom_path(&c);
         assert_eq!(result, None);
@@ -420,6 +438,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: Some("".into()),
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         let result = super::chat_avatar_custom_path(&c);
         assert_eq!(result, None);
@@ -438,6 +459,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: Some("   ".into()),
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         let result = super::chat_avatar_custom_path(&c);
         assert_eq!(result, None);
@@ -457,6 +481,9 @@ mod tests {
             unread: 0,
             custom_name: None,
             custom_avatar_path: Some(input.clone()),
+            send_from: None,
+            pinned: None,            folder: None,            replied: false, muted: false, hidden: false,
+            last_message: None,
         };
         let result = super::chat_avatar_custom_path(&c);
         assert_eq!(result, Some(input.as_str()));

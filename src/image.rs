@@ -41,6 +41,39 @@ impl std::fmt::Display for ImageLoadError {
 
 impl std::error::Error for ImageLoadError {}
 
+/// The square of a contact's picture to show, as JPEG or PNG: `crop` (left,
+/// top, width, height), chosen on the phone, or else a guess. `None` when the
+/// picture is fine as it is, or can't be read.
+pub fn contact_square(bytes: &[u8], crop: Option<(i32, i32, i32, i32)>) -> Option<Vec<u8>> {
+    use gtk::gdk_pixbuf::{InterpType, PixbufLoader};
+    /// Plenty for the largest face shown.
+    const EDGE: i32 = 512;
+    let loader = PixbufLoader::new();
+    let (written, closed) = (loader.write(bytes), loader.close());
+    written.and(closed).ok()?;
+    let picture = loader.pixbuf()?;
+    let picture = picture.apply_embedded_orientation().unwrap_or(picture);
+    let (w, h) = (picture.width(), picture.height());
+    let (x, y, cw, ch) = crop
+        .filter(|&(x, y, cw, ch)| x >= 0 && y >= 0 && cw > 0 && ch > 0 && x + cw <= w && y + ch <= h)
+        .unwrap_or_else(|| {
+            let edge = w.min(h);
+            // Faces are in the upper part of a tall picture.
+            ((w - edge) / 2, (h - edge) / 4, edge, edge)
+        });
+    if (cw, ch) == (w, h) {
+        return None;
+    }
+    let mut square = picture.new_subpixbuf(x, y, cw, ch);
+    let longest = cw.max(ch);
+    if longest > EDGE {
+        square = square.scale_simple(cw * EDGE / longest, ch * EDGE / longest, InterpType::Bilinear)?;
+    }
+    let (kind, options): (_, &[(&str, &str)]) =
+        if square.has_alpha() { ("png", &[]) } else { ("jpeg", &[("quality", "92")]) };
+    square.save_to_bufferv(kind, options).ok()
+}
+
 /// Decode a HEIC/HEIF image at `path` into tightly-packed RGBA pixels.
 ///
 /// Returns [`ImageLoadError::FileNotFound`] when the path doesn't exist, and
@@ -931,6 +964,39 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test 1 – real HEIC decodes to expected dimensions & pixel data
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn contact_pictures_are_cut_to_their_square() {
+        use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+        let make = |w, h| {
+            let all = Pixbuf::new(Colorspace::Rgb, false, 8, w, h).unwrap();
+            all.fill(0xff0000ff);
+            // A blue square stands for the face.
+            all.new_subpixbuf(10, 30, 40, 40).fill(0x0000ffff);
+            all.save_to_bufferv("png", &[]).unwrap()
+        };
+        let open = |bytes: Vec<u8>| {
+            let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+            loader.write(&bytes).unwrap();
+            loader.close().unwrap();
+            loader.pixbuf().unwrap()
+        };
+        let tall = make(100, 180);
+        let face = open(super::contact_square(&tall, Some((10, 30, 40, 40))).unwrap());
+        assert_eq!((face.width(), face.height()), (40, 40));
+        let pixels = face.read_pixel_bytes();
+        let last = pixels.len() - 3;
+        for at in [0, last] {
+            assert!(pixels[at] < 40 && pixels[at + 2] > 200, "only the face: {:?}", &pixels[at..at + 3]);
+        }
+        // No choice, or one that doesn't fit: a square from the upper part.
+        for crop in [None, Some((90, 0, 40, 40))] {
+            let guess = open(super::contact_square(&tall, crop).unwrap());
+            assert_eq!((guess.width(), guess.height()), (100, 100));
+        }
+        assert!(super::contact_square(&make(100, 100), None).is_none(), "already square");
+        assert!(super::contact_square(b"not a picture", None).is_none());
+    }
 
     #[test]
     fn heic_fixture_decodes_to_expected_dimensions_and_pixel_data() {

@@ -11,5 +11,7 @@ result-*
 # editor
 *.swp
 
+dist/
+cargo-home/
 .flatpak-builder
 build-dir

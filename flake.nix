@@ -176,8 +176,8 @@
               ./assets
               ./third_party
               ./crates
-              ./io.github.chrispouliot.Bubbles.desktop
-              ./io.github.chrispouliot.Bubbles.metainfo.xml
+              ./io.github.shotnine.Bubbles.desktop
+              ./io.github.shotnine.Bubbles.metainfo.xml
             ];
           };
           cargoLock = {
@@ -271,16 +271,16 @@
                 pkgs.gst_all_1.gst-plugins-rs
               }/lib/gstreamer-1.0"
 
-            install -Dm644 $src/io.github.chrispouliot.Bubbles.desktop \
-              $out/share/applications/io.github.chrispouliot.Bubbles.desktop
-            install -Dm644 $src/io.github.chrispouliot.Bubbles.metainfo.xml \
-              $out/share/metainfo/io.github.chrispouliot.Bubbles.metainfo.xml
-            install -Dm644 $src/assets/icons/hicolor/scalable/apps/io.github.chrispouliot.Bubbles.svg \
-              $out/share/icons/hicolor/scalable/apps/io.github.chrispouliot.Bubbles.svg
+            install -Dm644 $src/io.github.shotnine.Bubbles.desktop \
+              $out/share/applications/io.github.shotnine.Bubbles.desktop
+            install -Dm644 $src/io.github.shotnine.Bubbles.metainfo.xml \
+              $out/share/metainfo/io.github.shotnine.Bubbles.metainfo.xml
+            install -Dm644 $src/assets/icons/hicolor/scalable/apps/io.github.shotnine.Bubbles.svg \
+              $out/share/icons/hicolor/scalable/apps/io.github.shotnine.Bubbles.svg
             for sz in 64 128 256; do
               install -Dm644 \
-                "$src/assets/icons/hicolor/''${sz}x''${sz}/apps/io.github.chrispouliot.Bubbles.png" \
-                "$out/share/icons/hicolor/''${sz}x''${sz}/apps/io.github.chrispouliot.Bubbles.png"
+                "$src/assets/icons/hicolor/''${sz}x''${sz}/apps/io.github.shotnine.Bubbles.png" \
+                "$out/share/icons/hicolor/''${sz}x''${sz}/apps/io.github.shotnine.Bubbles.png"
             done
             # In-app action icons (splash hero, send button, etc.) live
             # under hicolor/scalable/actions/. The app references them by

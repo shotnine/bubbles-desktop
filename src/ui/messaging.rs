@@ -60,10 +60,14 @@ impl super::Ui {
     }
 
     /// Scroll to a loaded message (the original a reply quotes) and flash it.
-    /// A message that isn't loaded (an older page) is left alone.
+    /// An older one that isn't loaded opens the chat around it.
     pub(super) fn jump_to_message(&self, guid: &str) {
         let Some(bubble) = self.current_chips.borrow().get(guid).map(|e| e.bubble.clone()) else {
-            log::debug!("jump: original not loaded");
+            // Too far back to be loaded: open the chat around it.
+            let chat = self.open_summary.borrow().clone();
+            if let Some(chat) = chat {
+                self.open_chat_at(&chat, Some(guid.to_string()));
+            }
             return;
         };
         let Some(point) =
@@ -82,7 +86,49 @@ impl super::Ui {
         });
     }
 
+    /// The face over the open chat's name.
+    pub(super) fn show_header_face(&self, chat: &ChatSummary) {
+        clear_box(&self.header_face);
+        self.header_face.append(&self.chat_face(chat, 38));
+    }
+
+    /// The timeline of another chat fades up into place.
+    fn animate_chat_change(&self) {
+        let (old, new) = if self.scroller.has_css_class("chat-enter-a") {
+            ("chat-enter-a", "chat-enter-b")
+        } else {
+            ("chat-enter-b", "chat-enter-a")
+        };
+        self.scroller.remove_css_class(old);
+        self.scroller.add_css_class(new);
+    }
+
     pub(super) fn open_chat(&self, chat: &ChatSummary) {
+        self.open_chat_at(chat, None);
+    }
+
+    /// Open a chat at its newest messages, or around the message `at`.
+    pub(super) fn open_chat_at(&self, chat: &ChatSummary, at: Option<String>) {
+        if !self.is_hidden(chat.id) {
+            if self.folder.get() != crate::filter::Folder::Hidden {
+                self.lock_hidden();
+            }
+        } else if !self.hidden_open.get() {
+            // From a notification or a new message to somebody hidden.
+            let chat = chat.clone();
+            return self.ask_passcode(move |ui| {
+                ui.hidden_open.set(true);
+                ui.open_chat_at(&chat, at);
+            });
+        }
+        let library = self.library.borrow_mut().take();
+        if let Some(dialog) = library {
+            // Unless it was closed by hand.
+            if dialog.parent().is_some() {
+                dialog.close();
+            }
+        }
+        self.library_button.set_sensitive(true);
         // Switching away: stop any outbound typing on the previous chat, and clear
         // the inbound indicator (it belongs to the chat we're leaving).
         let prev = self.open_summary.borrow().clone();
@@ -98,8 +144,26 @@ impl super::Ui {
             self.clear_reply_target();
         }
         *self.open_summary.borrow_mut() = Some(chat.clone());
+        self.restore_hidden_draft(chat.id);
         self.content_page.set_title(&chat_title(chat, &self.handles, &self.contacts.borrow()));
+        self.show_header_face(chat);
+        self.refresh_wall();
+        self.mark_open_pin();
+        self.mark_open_row();
+        if prev.as_ref().map(|p| p.id) != Some(chat.id) {
+            self.animate_chat_change();
+        }
         self.rename_button.set_sensitive(true);
+        // Some members of such a group are unknown: read only.
+        let known = !chat.participants.iter().any(|p| crate::store::is_placeholder(p));
+        self.call_buttons.set_sensitive(known);
+        self.compose_outer.set_sensitive(known);
+        self.entry.set_placeholder_text(Some(if known {
+            "Message"
+        } else {
+            "Reply to this group from your phone"
+        }));
+        self.show_send_kind(chat);
         self.split.set_show_content(true);
         self.compose_outer.set_visible(true);
         // Drop the empty-state illustration now that a real conversation is
@@ -123,10 +187,24 @@ impl super::Ui {
                 // Capture the unread boundary BEFORE acking, then load and ack.
                 let first = store.first_unread_incoming(chat_id).await.ok().flatten();
                 let latest = store.latest_unread_incoming(chat_id).await.ok().flatten();
-                let msgs = store
-                    .messages_page(chat_id, None, PAGE_SIZE)
-                    .await
-                    .unwrap_or_default();
+                let around = match &at {
+                    Some(guid) => store
+                        .messages_around(chat_id, guid.clone(), PAGE_SIZE, 3 * PAGE_SIZE)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                let at = at.filter(|_| around.is_some());
+                let (msgs, more_below) = match around {
+                    Some(around) => around,
+                    None => (
+                        store.messages_page(chat_id, None, PAGE_SIZE).await.unwrap_or_default(),
+                        false,
+                    ),
+                };
+                // Reading an old part of the chat is not reading the new.
+                let latest = latest.filter(|_| !more_below);
                 // Batch-load previews with the messages (single round-trip,
                 // off the GTK main thread). The renderer reads from this map
                 // synchronously so it never blocks on a store call.
@@ -141,9 +219,11 @@ impl super::Ui {
                 let tapbacks = store.tapbacks_for_chat(chat_id).await.unwrap_or_default();
                 let live = live_tapbacks(&tapbacks);
                 let reactions = group_tapbacks_by_target(live);
-                (msgs, previews, first, latest.map(|(g, _)| g), reactions)
+                (msgs, previews, first, latest.map(|(g, _)| g), reactions, at, more_below)
             },
-            move |(msgs, previews, first, receipt_guid, reactions)| {
+            move |(msgs, previews, first, receipt_guid, reactions, at, more_below)| {
+                *ui.page_newest.borrow_mut() = if more_below { msgs.last().map(|m| (m.date, m.id)) } else { None };
+                ui.latest_pill.set_visible(more_below);
                 // Reset pagination for the newly opened chat.
                 *ui.page_oldest.borrow_mut() = msgs.first().map(|m| (m.date, m.id));
                 *ui.page_has_more.borrow_mut() = msgs.len() as i64 >= PAGE_SIZE;
@@ -171,11 +251,27 @@ impl super::Ui {
                     &ui.current_attachments,
                 );
 
-                let to = match &marker {
-                    Some(w) => ScrollTo::Widget(w.clone()),
-                    None => ScrollTo::Bottom,
+                ui.fetch_cloud_photos(&msgs);
+                ui.fetch_cloud_stickers(&reactions, &msgs);
+
+                let target = at
+                    .as_ref()
+                    .and_then(|guid| ui.current_chips.borrow().get(guid).map(|e| e.bubble.clone().upcast()));
+                let to = match (target, &marker) {
+                    (Some(w), _) => ScrollTo::Widget(w),
+                    (None, Some(w)) => ScrollTo::Widget(w.clone()),
+                    (None, None) => ScrollTo::Bottom,
                 };
                 ui.scroll_to(to);
+                if let Some(guid) = at {
+                    // Once the layout has settled, centre it and flash it.
+                    let ui = ui.clone();
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(450), move || {
+                        if ui.current_chips.borrow().contains_key(&guid) {
+                            ui.jump_to_message(&guid);
+                        }
+                    });
+                }
                 // The divider has done its job — showed where you left off and
                 // scrolled there. Dismiss it shortly so it doesn't linger over
                 // messages you've now read.
@@ -200,6 +296,7 @@ impl super::Ui {
         // Rebuild only the window currently loaded (oldest shown -> now), so a
         // new message doesn't collapse history the user scrolled up to read.
         let since = *self.page_oldest.borrow();
+        let until = *self.page_newest.borrow();
         // While the window is backgrounded, recompute the unread boundary so the
         // "New Messages" divider appears live — you can glance at the background
         // window and see it. While focused, keep the existing anchor: the chat is
@@ -207,7 +304,14 @@ impl super::Ui {
         let recompute_unread = !self.focused.get();
         gtk_bridge::spawn(
             async move {
-                let msgs = store.messages_from(chat_id, since).await;
+                let mut msgs = store.messages_from(chat_id, since).await;
+                let mut sent_now = false;
+                if let (Ok(msgs), Some(until)) = (&mut msgs, until) {
+                    // Looking at an old part: a message just sent from here
+                    // brings the view back to the end, others don't disturb it.
+                    sent_now = msgs.last().is_some_and(|m| m.pending && m.is_from_me);
+                    msgs.retain(|m| (m.date, m.id) <= until);
+                }
                 let previews = if let Ok(msgs) = &msgs {
                     store
                         .message_link_previews_for(msgs.iter().map(|m| m.guid.clone()).collect())
@@ -225,9 +329,13 @@ impl super::Ui {
                 let tapbacks = store.tapbacks_for_chat(chat_id).await.unwrap_or_default();
                 let live = live_tapbacks(&tapbacks);
                 let reactions = group_tapbacks_by_target(live);
-                (msgs, previews, first, reactions)
+                (msgs, previews, first, reactions, sent_now)
             },
-            move |(res, previews, first, reactions)| {
+            move |(res, previews, first, reactions, sent_now)| {
+                if sent_now {
+                    ui.show_latest();
+                    return;
+                }
                 let msgs = res.unwrap_or_else(|e| {
                     eprintln!("messages load error: {e:#}");
                     Vec::new()
@@ -236,13 +344,17 @@ impl super::Ui {
                     *ui.unread.borrow_mut() = first;
                 }
                 let adj = ui.scroller.vadjustment();
-                let at_bottom = adj.value() + adj.page_size() >= adj.upper() - 80.0;
+                let reading_on = ui.reading_on.take();
+                let at_bottom = !reading_on && adj.value() + adj.page_size() >= adj.upper() - 80.0;
                 let prev = adj.value();
 
                 // Read tracked state and decide how to update the view.
                 let prev_guids = ui.rendered_guids.borrow().clone();
                 let prev_receipt = ui.current_receipt_text.borrow().clone();
                 let prev_reactions = ui.collect_current_reactions();
+                let rebuild = ui.force_rebuild.take();
+                ui.fetch_cloud_photos(&msgs);
+                ui.fetch_cloud_stickers(&reactions, &msgs);
                 let plan = plan::plan_chat_update_with_attachments(
                     &prev_guids,
                     prev_receipt.as_deref(),
@@ -252,6 +364,7 @@ impl super::Ui {
                     &msgs,
                     &reactions,
                 );
+                let plan = if rebuild { ChatUpdatePlan::Rebuild } else { plan };
 
                 // Remove any stale typing row that was left in the container by
                 // the typing-indicator path.  For the Rebuild path this is a no-op
@@ -322,6 +435,12 @@ impl super::Ui {
                             ui.msg_container.append(w);
                         }
                         update_timeline_timestamps(&msgs, &ui.current_chips.borrow());
+                        // New ones come in with a bounce, from their own side.
+                        for m in new_tail.iter().filter(|_| !reading_on) {
+                            if let Some(entry) = ui.current_chips.borrow().get(&m.guid) {
+                                entry.bubble.add_css_class(if m.is_from_me { "msg-out" } else { "msg-in" });
+                            }
+                        }
                         if let Some(w) = marker {
                             *ui.unread_marker.borrow_mut() = Some(w.clone());
                             *ui.unread_marker_shown.borrow_mut() = true;
@@ -541,6 +660,8 @@ impl super::Ui {
                 }
 
                 *ui.page_oldest.borrow_mut() = older.first().map(|m| (m.date, m.id));
+                ui.fetch_cloud_photos(&older);
+                ui.fetch_cloud_stickers(&reactions, &older);
                 *ui.page_has_more.borrow_mut() = older.len() as i64 >= PAGE_SIZE;
 
                 // Capture the anchor right before we change the height — not
@@ -753,6 +874,14 @@ impl super::Ui {
         );
     }
 
+    /// From an old part of the chat back to its newest messages.
+    pub(super) fn show_latest(&self) {
+        let chat = self.open_summary.borrow().clone();
+        if let Some(chat) = chat {
+            self.open_chat(&chat);
+        }
+    }
+
     /// Load everything from the first unread message down to now, render with the
     /// divider in place, and scroll to it. Backs the floating pill.
     pub(super) fn jump_to_first_unread(&self) {
@@ -796,6 +925,8 @@ impl super::Ui {
                     return;
                 }
                 *ui.page_oldest.borrow_mut() = msgs.first().map(|m| (m.date, m.id));
+                *ui.page_newest.borrow_mut() = None;
+                ui.latest_pill.set_visible(false);
                 // Read history still sits above the first unread.
                 *ui.page_has_more.borrow_mut() = true;
                 *ui.page_loading.borrow_mut() = false;
